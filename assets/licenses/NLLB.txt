@@ -1,0 +1,16 @@
+NLLB-200 distilled 600M by Meta AI / Facebook AI
+Original model: https://huggingface.co/facebook/nllb-200-distilled-600M
+INT8 conversion by JustFrederik:
+https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8
+Model revision: 302d78f00e6fdb50a1064059df7c392b735e9d05
+
+License: Creative Commons Attribution-NonCommercial 4.0 International
+License terms: https://creativecommons.org/licenses/by-nc/4.0/
+Legal code: https://creativecommons.org/licenses/by-nc/4.0/legalcode
+
+This model is for non-commercial use. The model was converted to CTranslate2
+INT8 format by JustFrederik. The application uses these converted weights
+without additional training or modifications.
+
+Citation: NLLB Team et al. (2022), No Language Left Behind:
+Scaling Human-Centered Machine Translation, https://arxiv.org/abs/2207.04672

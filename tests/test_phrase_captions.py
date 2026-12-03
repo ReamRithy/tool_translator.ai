@@ -1,0 +1,167 @@
+"""Phrase timing, outlined Khmer, blur layering, and letterboxed video geometry."""
+
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+import numpy as np
+from PyQt6.QtCore import QUrl
+from PyQt6.QtGui import QImage
+from PyQt6.QtMultimedia import QVideoFrame
+
+from modules.caption_layout import caption_anchor, write_phrase_ass
+from modules.subtitle_generator import SubtitleGenerator, SubtitleLine
+from modules.video_masks import VideoMask
+from modules.video_processor import VideoProcessor, _run
+import test_page_scrolling as scrolling
+
+
+class CaptionLayoutTests(unittest.TestCase):
+    def test_subtitle_cover_is_selected_instead_of_corner_logo(self):
+        masks = [VideoMask(.85, .8, .1, .1), VideoMask(.1, .72, .8, .14)]
+        anchor = caption_anchor(masks)
+        self.assertAlmostEqual(anchor.x, .5)
+        self.assertAlmostEqual(anchor.y, .79)
+        self.assertEqual(caption_anchor(masks[:1]), caption_anchor())
+
+    def test_cover_follows_fit_padding_and_center_crop(self):
+        masks = [VideoMask(.1, .7, .8, .1)]
+        fit = caption_anchor(masks, (640, 360), (360, 640), "fit")
+        self.assertAlmostEqual(fit.y, (218.75 + .75 * 202.5) / 640)
+        cropped = caption_anchor(masks, (640, 360), (360, 640), "fill")
+        self.assertAlmostEqual(cropped.y, .75)
+
+    def test_ass_keeps_phrase_times_and_ends_previous_phrase_at_next_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            lines = [SubtitleLine(1, .25, 2, "one", "សួស្តី"),
+                     SubtitleLine(2, 1.25, 2.25, "two", "សុខសប្បាយទេ")]
+            path = write_phrase_ass(lines, Path(root) / "caption.ass", (640, 360), caption_anchor())
+            text = Path(path).read_text(encoding="utf-8-sig")
+            self.assertIn("0:00:00.25,0:00:01.25", text)
+            self.assertIn("0:00:01.25,0:00:02.25", text)
+            self.assertIn("សួស្តី", text)
+            self.assertEqual(lines[0].end, 2)
+
+
+class CaptionPreviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scrolling.PageScrollingTests.setUpClass()
+
+    def setUp(self):
+        self.fixture = scrolling.PageScrollingTests()
+        self.fixture.setUp()
+        self.page = self.fixture.page
+
+    def tearDown(self):
+        self.fixture.tearDown()
+
+    def test_enabled_by_default_and_source_video_can_show_translated_phrases(self):
+        page = self.page
+        self.assertTrue(page.chk_burn_subtitles.isChecked())
+        page.video_path = str(Path("source.mp4").resolve())
+        page.subtitle_lines = [SubtitleLine(1, .2, 1, "hello", "សួស្តី")]
+        page._refresh_subtitle_table()
+        page.player = Mock()
+        page.player.source.return_value = QUrl.fromLocalFile(page.video_path)
+        page.player.position.return_value = 500
+        page._load_player(page.video_path)
+        page._update_subtitle_overlay(500)
+        self.assertEqual(page.subtitle_overlay.text(), "សួស្តី")
+        page._burned_caption_paths.add(page.video_path)
+        page._load_player(page.video_path)
+        self.assertEqual(page.subtitle_overlay.text(), "")
+
+    def test_overlay_stays_over_blur_inside_portrait_picture_after_resize(self):
+        page = self.page
+        page._video_masks = [VideoMask(.1, .72, .8, .14)]
+        page.chk_video_masks.setChecked(True)
+        page.subtitle_lines = [SubtitleLine(1, 0, 1, "hello", "សួស្តី")]
+        page._refresh_subtitle_table()
+        page._show_dubbed_subtitles = True
+        image = QImage(180, 320, QImage.Format.Format_RGB32)
+        image.fill(0xff204090)
+        page.video_widget._receive_frame(QVideoFrame(image))
+        page._update_subtitle_overlay(500)
+        rendered = page.subtitle_overlay.grab().toImage()
+        whites = sum(1 for y in range(rendered.height()) for x in range(rendered.width())
+                     if min(rendered.pixelColor(x, y).red(), rendered.pixelColor(x, y).green(),
+                            rendered.pixelColor(x, y).blue()) > 220)
+        self.assertGreater(whites, 0, "The black outline must not cover the white Khmer fill")
+        for width in (1100, 1700):
+            self.fixture.window.resize(width, 800)
+            self.fixture.app.processEvents()
+            frame = page.video_widget.content_rect()
+            box = page.subtitle_overlay.geometry()
+            self.assertGreaterEqual(box.left(), frame.left() - 1)
+            self.assertLessEqual(box.right(), frame.right() + 1)
+            self.assertAlmostEqual(box.center().y(), frame.top() + frame.height() * .79, delta=2)
+        page._update_subtitle_overlay(1000)
+        self.assertFalse(page.subtitle_overlay.isVisible())
+
+
+class BurnedPhraseTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.processor = VideoProcessor()
+        self.source = str(self.root / "source.mp4")
+        self.audio = str(self.root / "voice.wav")
+        _run([self.processor.ffmpeg, "-y", "-f", "lavfi", "-i", "color=blue:s=640x360:r=20",
+              "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", self.source])
+        _run([self.processor.ffmpeg, "-y", "-f", "lavfi", "-i",
+              "sine=frequency=440:sample_rate=48000", "-t", "2", self.audio])
+        self.srt = str(self.root / "khmer.srt")
+        SubtitleGenerator().export_srt([SubtitleLine(1, .3, 1.2, "hello", "សួស្តី អ្នកទាំងអស់គ្នា")], self.srt)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def pixels(self, path, position, size):
+        frame = _run([self.processor.ffmpeg, "-v", "error", "-ss", str(position), "-i", path,
+                      "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        return np.frombuffer(frame.stdout, np.uint8).reshape(size[1], size[0], 3)
+
+    def test_phrase_is_sharp_over_blur_and_disappears_outside_its_speech_window(self):
+        output = str(self.root / "captioned.mp4")
+        self.processor.merge_audio_into_video(
+            self.source, self.audio, output, srt_path=self.srt, burn_subtitles=True,
+            video_masks=[VideoMask(.1, .72, .8, .14, "blur", 40)], normalize_audio=False,
+        )
+        for position, expected in ((.1, False), (.5, True), (1.4, False)):
+            pixels = self.pixels(output, position, (640, 360))
+            white = np.all(pixels > 220, axis=2)
+            self.assertEqual(bool(white.any()), expected)
+            if expected:
+                ys, _ = np.where(white)
+                self.assertAlmostEqual(float(ys.mean()), 360 * .79, delta=16)
+                self.assertTrue(np.any(np.all(pixels < 35, axis=2)))  # outline
+        self.assertEqual(list(self.root.glob("video_export_*")), [])
+
+    def test_burned_subtitle_follows_blur_after_portrait_fit(self):
+        output = str(self.root / "portrait.mp4")
+        self.processor.merge_audio_into_video(
+            self.source, self.audio, output, srt_path=self.srt, burn_subtitles=True,
+            video_masks=[VideoMask(.1, .72, .8, .14)], video_size=(360, 640),
+            normalize_audio=False,
+        )
+        pixels = self.pixels(output, .5, (360, 640))
+        ys, _ = np.where(np.all(pixels > 220, axis=2))
+        self.assertGreater(len(ys), 0)
+        expected = caption_anchor([VideoMask(.1, .72, .8, .14)], (640, 360), (360, 640))
+        self.assertAlmostEqual(float(ys.mean()), expected.y * 640, delta=16)
+
+    def test_original_video_without_generated_voice_burns_only_when_enabled(self):
+        for burn in (False, True):
+            output = str(self.root / f"original_burn_{burn}.mp4")
+            self.processor.export_timeline_video(self.source, output, srt_path=self.srt, burn_subtitles=burn)
+            pixels = self.pixels(output, .5, (640, 360))
+            self.assertEqual(bool(np.all(pixels > 220, axis=2).any()), burn)
+
+
+if __name__ == "__main__":
+    unittest.main()

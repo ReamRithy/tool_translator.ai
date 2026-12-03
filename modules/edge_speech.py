@@ -1,0 +1,328 @@
+"""Fast async Edge TTS client with Khmer cluster chunking and bounded retries."""
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import subprocess
+import tempfile
+import unicodedata
+from xml.sax.saxutils import escape
+
+import aiohttp
+import edge_tts
+from edge_tts.exceptions import (
+    ConnectionClosedBeforeAudio,
+    EdgeTTSException,
+    IncompleteAudio,
+    NoAudioReceived,
+)
+
+from modules.audio_continuity import trim_outer_silence
+from modules.speech_pacing import split_sentences
+from modules.speech_retry import retry_after_seconds
+from modules.video_processor import _ffmpeg_bin
+
+MAX_REQUEST_BYTES = 1800
+RECOVERY_REQUEST_BYTES = 450
+MIN_REQUEST_BYTES = 160
+MAX_ATTEMPTS = 4
+CHUNK_CONCURRENCY = 8
+CONNECT_TIMEOUT_SEC = 5
+RECEIVE_TIMEOUT_SEC = 12
+SAVE_TIMEOUT_SEC = 18
+
+
+class EdgeSpeechError(RuntimeError):
+    def __init__(self, message, *, service_unavailable=False, failure_kind="", retry_after=None):
+        super().__init__(message)
+        self.service_unavailable = service_unavailable
+        self.failure_kind = failure_kind
+        self.retry_after = retry_after
+
+
+def clean_speech_text(text):
+    text = unicodedata.normalize("NFC", text or "")
+    cleaned = []
+    for ch in text:
+        code = ord(ch)
+        if ch.isspace() or ch == "\u200b":
+            cleaned.append(" ")
+        elif 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD or 0x10000 <= code <= 0x10FFFF:
+            if unicodedata.category(ch) != "Cf":
+                cleaned.append(ch)
+    normalized = " ".join("".join(cleaned).split())
+    if not any(unicodedata.category(c)[0] in "LN" for c in normalized):
+        raise EdgeSpeechError("Please enter words to read. The text contains only spaces or symbols.")
+    return normalized
+
+
+def split_speech_text(text, max_bytes=MAX_REQUEST_BYTES):
+    """Split text within UTF-8 XML byte budget while keeping Khmer clusters intact."""
+    if max_bytes < 32:
+        raise ValueError("Speech request size must be at least 32 bytes.")
+    text = clean_speech_text(text)
+    clusters = []
+    for ch in text:
+        if clusters and (unicodedata.category(ch).startswith("M") or clusters[-1].endswith("\u17d2")):
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+    sizes = [len(escape(cluster).encode("utf-8")) for cluster in clusters]
+    if any(size > max_bytes for size in sizes):
+        raise EdgeSpeechError("The text contains an unusually long character sequence. Please check the pasted text.")
+
+    chunks = []
+    start = 0
+    while start < len(clusters):
+        end, used, boundary = start, 0, None
+        while end < len(clusters) and used + sizes[end] <= max_bytes:
+            used += sizes[end]
+            if clusters[end] in {" ", "\u17d4", "\u17d5", ".", "!", "?", ";", ":", ",", "\n"}:
+                boundary = end + 1
+            end += 1
+        split_at = boundary if (end < len(clusters) and boundary is not None and boundary > start) else end
+        chunk = "".join(clusters[start:split_at]).strip()
+        if chunk and any(unicodedata.category(c)[0] in "LN" for c in chunk):
+            chunks.append(chunk)
+        start = split_at
+    return chunks
+
+
+def _recovery_chunks(text):
+    sentences = [p for p in split_sentences(text) if any(unicodedata.category(c)[0] in "LN" for c in p)]
+    if len(sentences) > 1:
+        return sentences
+    size = len(escape(text).encode("utf-8"))
+    if size <= MIN_REQUEST_BYTES:
+        return []
+    return split_speech_text(text, RECOVERY_REQUEST_BYTES if size > RECOVERY_REQUEST_BYTES else MIN_REQUEST_BYTES)
+
+
+def _classify_error(exc, voice, attempt):
+    interrupted = isinstance(exc, (ConnectionClosedBeforeAudio, IncompleteAudio))
+    no_audio = isinstance(exc, NoAudioReceived) and not interrupted
+    rate_limited = isinstance(exc, aiohttp.ClientResponseError) and exc.status == 429
+    access_denied = isinstance(exc, aiohttp.ClientResponseError) and exc.status in {401, 403}
+    retry_after = (
+        retry_after_seconds((exc.headers or {}).get("Retry-After"))
+        if isinstance(exc, aiohttp.ClientResponseError)
+        else None
+    )
+    server_wait = isinstance(exc, aiohttp.ClientResponseError) and exc.status >= 500 and retry_after is not None
+    if access_denied:
+        detail = f"The Edge speech service denied access (HTTP {exc.status}). Check service access, proxy or firewall settings."
+        kind = "auth"
+    elif rate_limited:
+        detail = "The speech service is rate-limiting requests (HTTP 429). Completed audio is saved; try the missing lines later."
+        kind = "rate_limit"
+    elif interrupted:
+        detail = (
+            "Microsoft closed the connection before complete speech arrived. "
+            "Completed lines are saved; Generate Voice can retry the missing lines."
+        )
+        kind = "connection"
+    elif no_audio:
+        detail = (
+            "Microsoft completed this request without audio. The selected voice may be "
+            "temporarily unavailable or unable to read this passage. "
+            "Other subtitle lines can still be generated; retry or edit this line."
+        )
+        kind = "no_audio"
+    elif isinstance(exc, asyncio.TimeoutError):
+        detail = "The speech request timed out. Check your connection and try again."
+        kind = "connection"
+    else:
+        detail = "Could not reach the speech service. Check your internet connection, proxy or firewall."
+        kind = "connection"
+    return (
+        EdgeSpeechError(
+            f"Online speech failed for {voice} after {attempt + 1} attempts. {detail}",
+            service_unavailable=True,
+            failure_kind=kind,
+            retry_after=retry_after,
+        ),
+        no_audio,
+        rate_limited or server_wait or access_denied,
+    )
+
+
+async def _save_part(text, voice, rate, destination, notify, pitch="+0Hz", semaphore=None):
+    async def _run_attempts():
+        for attempt in range(MAX_ATTEMPTS):
+            destination.unlink(missing_ok=True)
+            try:
+                communicate = edge_tts.Communicate(
+                    text,
+                    voice,
+                    rate=rate,
+                    pitch=pitch,
+                    connect_timeout=CONNECT_TIMEOUT_SEC,
+                    receive_timeout=RECEIVE_TIMEOUT_SEC,
+                    max_retries=0,
+                )
+                await asyncio.wait_for(communicate.save(str(destination)), timeout=SAVE_TIMEOUT_SEC)
+                if not destination.is_file() or destination.stat().st_size < 512:
+                    raise NoAudioReceived("The service returned an empty audio file.")
+                return
+            except (EdgeTTSException, aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as exc:
+                destination.unlink(missing_ok=True)
+                err, no_audio, immediate_stop = _classify_error(exc, voice, attempt)
+                split_now = no_audio and len(_recovery_chunks(text)) > 1
+                if attempt == MAX_ATTEMPTS - 1 or split_now or immediate_stop:
+                    raise err from exc
+                delay = 0.08 * (attempt + 1)
+                notify(f"Speech retry ({attempt + 2}/{MAX_ATTEMPTS})…")
+                await asyncio.sleep(delay)
+            except ValueError as exc:
+                raise EdgeSpeechError(f"Invalid speech request: {exc}") from exc
+
+    if semaphore is not None:
+        async with semaphore:
+            await _run_attempts()
+    else:
+        await _run_attempts()
+
+
+async def _save_phrase_tree(phrase, voice, rate, pitch, temp, name, notify, semaphore):
+    part = temp / f"{name}.mp3"
+    try:
+        await _save_part(phrase, voice, rate, part, notify, pitch, semaphore=semaphore)
+        return [part]
+    except EdgeSpeechError as exc:
+        if exc.failure_kind != "no_audio":
+            raise
+        smaller = _recovery_chunks(phrase)
+        if len(smaller) < 2:
+            raise
+        notify("Recovering passage in shorter phrases…")
+        tasks = [
+            asyncio.create_task(
+                _save_phrase_tree(sub, voice, rate, pitch, temp, f"{name}_{idx:05d}", notify, semaphore)
+            )
+            for idx, sub in enumerate(smaller)
+        ]
+        nested = await asyncio.gather(*tasks)
+        parts = []
+        for group in nested:
+            parts.extend(group)
+        return parts
+
+
+def _prepare_part_wav(args):
+    index, part, temp = args
+    decoded = temp / f"decoded_{index:05d}.wav"
+    joined = temp / f"joined_{index:05d}.wav"
+    try:
+        subprocess.run(
+            [_ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-i", str(part), "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(decoded)],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        trim_outer_silence(decoded, joined)
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        raise EdgeSpeechError("Could not prepare a complete speech passage for joining.") from exc
+    return joined
+
+
+def _assemble_edge_parts(parts, destination, temp):
+    if len(parts) == 1:
+        parts[0].replace(destination)
+        return
+    workers = min(CHUNK_CONCURRENCY, len(parts))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            prepared = list(pool.map(_prepare_part_wav, [(i, p, temp) for i, p in enumerate(parts)]))
+    else:
+        prepared = [_prepare_part_wav((0, parts[0], temp))]
+    playlist = temp / "parts.txt"
+    playlist.write_text("".join(f"file '{part.name}'\n" for part in prepared), encoding="ascii")
+    assembled = temp / "complete.mp3"
+    try:
+        subprocess.run(
+            [_ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-f", "concat", "-safe", "1", "-i", str(playlist),
+             "-c:a", "libmp3lame", "-b:a", "192k", str(assembled)],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.CalledProcessError as exc:
+        raise EdgeSpeechError("Could not assemble speech audio: " + exc.stderr.decode(errors="replace")[-400:]) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise EdgeSpeechError("Assembling the speech audio timed out. Please try a shorter text.") from exc
+    except OSError as exc:
+        raise EdgeSpeechError("Could not start FFmpeg to assemble speech. Reinstall imageio-ffmpeg or configure FFmpeg.") from exc
+    if not assembled.is_file() or assembled.stat().st_size < 512:
+        raise EdgeSpeechError("The speech service produced no playable audio.")
+    assembled.replace(destination)
+
+
+def synthesize_edge(text, voice, rate, out_path, progress_cb=None, *, pitch="+0Hz"):
+    """Synthesize text into a single complete MP3 without redundant FFmpeg work."""
+    chunks = split_speech_text(text)
+    notify = progress_cb or (lambda _msg: None)
+    destination = Path(out_path).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="edge_speech_", dir=destination.parent) as directory:
+        temp = Path(directory)
+
+        async def _synthesize():
+            semaphore = asyncio.Semaphore(CHUNK_CONCURRENCY)
+            tasks = []
+            for idx, chunk in enumerate(chunks):
+                notify(f"Generating Khmer speech {idx + 1}/{len(chunks)} ({voice})…")
+                tasks.append(
+                    asyncio.create_task(
+                        _save_phrase_tree(chunk, voice, rate, pitch, temp, f"part_{idx:05d}", notify, semaphore)
+                    )
+                )
+            nested = await asyncio.gather(*tasks)
+            return [p for group in nested for p in group]
+
+        parts = asyncio.run(_synthesize())
+        _assemble_edge_parts(parts, destination, temp)
+
+
+def synthesize_edge_segments(segments, progress_cb=None, *, max_concurrency=CHUNK_CONCURRENCY):
+    """Synthesize multiple independent Edge TTS segments concurrently in one loop."""
+    if not segments:
+        return
+    notify = progress_cb or (lambda _msg: None)
+    prepared = []
+    for idx, (text, voice, rate, pitch, out_path, label) in enumerate(segments):
+        chunks = split_speech_text(text)
+        dest = Path(out_path).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        prepared.append((idx, chunks, voice, rate, pitch, dest, label))
+
+    base_dir = prepared[0][5].parent
+    with tempfile.TemporaryDirectory(prefix="edge_batch_", dir=base_dir) as directory:
+        temp = Path(directory)
+
+        async def _run_all():
+            semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+            async def _run_one(item_idx, chunks, voice, rate, pitch, label):
+                if label:
+                    notify(label)
+                tasks = [
+                    asyncio.create_task(
+                        _save_phrase_tree(
+                            chunk, voice, rate, pitch, temp,
+                            f"seg_{item_idx:05d}_part_{c_idx:03d}", notify, semaphore,
+                        )
+                    )
+                    for c_idx, chunk in enumerate(chunks)
+                ]
+                nested = await asyncio.gather(*tasks)
+                return [p for group in nested for p in group]
+
+            tasks = [
+                asyncio.create_task(_run_one(idx, chunks, voice, rate, pitch, label))
+                for idx, chunks, voice, rate, pitch, _, label in prepared
+            ]
+            return await asyncio.gather(*tasks)
+
+        part_groups = asyncio.run(_run_all())
+        for (_, _, _, _, _, dest, _), parts in zip(prepared, part_groups):
+            _assemble_edge_parts(parts, dest, temp)

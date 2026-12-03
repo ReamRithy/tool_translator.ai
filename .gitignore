@@ -1,0 +1,32 @@
+# Python & caches
+.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv*/
+
+# Local database, secrets, and logs
+.env
+*.log
+database/*.db
+database/*.sqlite*
+
+# Downloaded AI models & caches
+models/
+
+# Generated user media, previews, and outputs
+audio/
+Output/
+exports/*
+!exports/.gitkeep
+subtitles/*
+!subtitles/.gitkeep
+videos/*
+!videos/.gitkeep
+
+# External vendored repos with nested git metadata
+vendor/Khmer_VITs_TTS/

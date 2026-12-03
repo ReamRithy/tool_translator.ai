@@ -1,0 +1,4 @@
+# Optional AI removal of original voices while retaining background music/sounds.
+# Install with the same Python interpreter used to launch main.py.
+demucs==4.0.1
+soundfile>=0.12,<1

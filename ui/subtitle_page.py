@@ -1,0 +1,1408 @@
+"""
+subtitle_page.py
+-----------------
+Three-column video-dubbing workspace: video and log on the left,
+subtitle editing in the center, and voice/audio/masking settings on the right.
+The layout is built in studio_layout.py; media operations remain here.
+
+Runs every heavy operation (whisper, translation, tts, ffmpeg) on a
+background QThread (see ui/worker.py) so the UI never freezes.
+"""
+
+import os
+import html
+import uuid
+import bisect
+import hashlib
+import json
+from PyQt6.QtCore import Qt, QUrl, QTimer
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PyQt6.QtWidgets import (
+    QWidget, QPushButton, QTableWidgetItem, QFileDialog, QMessageBox, QApplication,
+)
+
+from modules.speech_to_text import SpeechToText
+from modules.translator import Translator
+from modules.text_to_speech import AUDIO_DIR, TextToSpeech
+from modules.voice_batch import generate_voice_batch, generate_cached_voice, DEFAULT_WORKERS
+from modules.subtitle_generator import SubtitleGenerator, SubtitleLine
+from modules.video_processor import VideoProcessor, SUPPORTED_VIDEO_EXT
+from modules.database_manager import db
+from modules.gemini_handoff import GeminiHandoff, GeminiHandoffError
+from modules.gemini_managed_browser import GeminiManagedBrowser
+from modules.caption_layout import caption_anchor
+from ui.worker import Worker, error_summary
+from ui.video_mask_dialog import VideoMaskDialog
+
+
+class SubtitlePage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.video_path = None
+        self.audio_path = None
+        self.project_id = None
+        self.subtitle_lines: list[SubtitleLine] = []
+        self.detected_language: str | None = None
+        self._worker = None
+        self._preview_video_path = None
+        self._pending_preview_path = None
+        self._preview_files = set()
+        self._line_audio_paths = []
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._ready_preview_signature = None
+        self._show_dubbed_subtitles = False
+        self._burned_caption_paths = set()
+        self._caption_source_size = None
+        self._subtitle_order = []
+        self._subtitle_starts = []
+        self._sync_row_map = []
+        self._video_masks = []
+        self._gemini_handoff = None
+        self._gemini_bridge = None
+        self._gemini_candidate = ""
+        self._gemini_last_checked = None
+        self._gemini_bridge_last_state = None
+
+        self.stt_engine = SpeechToText(model_size="tiny")
+        self.translator = None
+        try:
+            self.translator = Translator()
+        except Exception:
+            pass
+        mode = db.get_setting("voice_generation_mode", "online") or "online"
+        if mode not in {"online", "auto"}:
+            mode = "online"
+        self.tts_engine = TextToSpeech(
+            engine=mode,
+            api_key=db.get_setting("kiri_api_key", ""),
+            request_timeout=150,
+        )
+        self.subgen = SubtitleGenerator()
+        self.video_proc = VideoProcessor()
+
+        self.player = QMediaPlayer()
+        self.audio_output = QAudioOutput()
+        self.player.setAudioOutput(self.audio_output)
+
+        self._build_ui()
+        self.player.positionChanged.connect(self._update_subtitle_overlay)
+        self.player.positionChanged.connect(self._update_playback_time)
+        self.player.durationChanged.connect(self._update_playback_time)
+        self.player.playbackStateChanged.connect(self._on_player_state_changed)
+        self.player.errorOccurred.connect(self._on_player_error)
+        self.player.sourceChanged.connect(lambda _: self.video_widget.clear())
+        self.player.tracksChanged.connect(lambda: self.player.setActiveSubtitleTrack(-1))
+        self.video_widget.frameGeometryChanged.connect(self._on_caption_frame_changed)
+        self.chk_burn_subtitles.toggled.connect(self._on_caption_settings_changed)
+        self.chk_auto_detect_speaker.toggled.connect(self._on_voice_settings_changed)
+        self.voice_combo.currentTextChanged.connect(self._on_voice_settings_changed)
+        self.speed_spin.valueChanged.connect(self._on_voice_settings_changed)
+        self.pitch_spin.valueChanged.connect(self._on_voice_settings_changed)
+        self.chk_preserve_background.toggled.connect(self._on_background_settings_changed)
+        self.background_volume_spin.valueChanged.connect(self._on_background_settings_changed)
+        self.chk_video_masks.toggled.connect(self._on_mask_settings_changed)
+        self._gemini_clipboard_timer = QTimer(self)
+        self._gemini_clipboard_timer.setSingleShot(True)
+        self._gemini_clipboard_timer.timeout.connect(self._process_gemini_clipboard)
+        self._gemini_bridge_timer = QTimer(self)
+        self._gemini_bridge_timer.setInterval(1000)
+        self._gemini_bridge_timer.timeout.connect(self._check_gemini_bridge)
+        QApplication.clipboard().dataChanged.connect(self._on_gemini_clipboard_changed)
+        QApplication.instance().aboutToQuit.connect(self._close_gemini_bridge)
+
+    # ================================================================== #
+    # UI construction
+    # ================================================================== #
+    def _build_ui(self):
+        from ui.studio_layout import build_studio_ui
+        build_studio_ui(self)
+
+    def closeEvent(self, event):
+        self.timeline.shutdown()
+        super().closeEvent(event)
+
+    # ================================================================== #
+    # Logging helper
+    # ================================================================== #
+    def log(self, message: str):
+        self.log_console.append(message)
+        self.status_label.setText(message[:120])
+        if hasattr(self.window(), "statusBar"):
+            self.window().statusBar().showMessage(message[:160])
+
+    # ================================================================== #
+    # 1. Import video
+    # ================================================================== #
+    def on_import_video(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select video", "", "Video Files (*.mp4 *.mkv *.avi *.mov)"
+        )
+        if not path:
+            return
+        self.timeline.reset()
+        self._cancel_gemini_handoff()
+        self.video_path = path
+        self._caption_source_size = None
+        self._video_masks = []
+        self.chk_video_masks.setChecked(False)
+        self.mask_summary.setText("No regions configured")
+        self.subtitle_lines = []
+        self._line_audio_paths = []
+        self.detected_language = None
+        self._ready_preview_signature = None
+        self._refresh_subtitle_table()
+        self.audio_path = None
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._preview_video_path = None
+        self._load_player(path)
+        self.project_id = db.create_project(os.path.basename(path), "video", path)
+        self.log(f"Imported video: {path}")
+
+    # ================================================================== #
+    # 2. Extract audio
+    # ================================================================== #
+    def on_extract_audio(self):
+        if not self.video_path:
+            self._warn("Please import a video first.")
+            return
+        self._run_task(
+            self.video_proc.extract_audio, self.video_path,
+            on_done=self._on_extract_audio_done,
+            busy_text="Extracting audio..."
+        )
+
+    def _on_extract_audio_done(self, audio_path):
+        self.audio_path = audio_path
+        self.log(f"Audio extracted: {audio_path}")
+        QMessageBox.information(self, "បញ្ចប់ដោយជោគជ័យ ✅", "Audio extracted successfully!")
+
+    # ================================================================== #
+    # 3. Transcribe
+    # ================================================================== #
+    def on_transcribe(self):
+        source = self.audio_path or self.video_path
+        if not source:
+            self._warn("Please import a video / extract audio first.")
+            return
+        self.stt_engine.model_size = self.model_combo.currentText()
+        self._run_task(
+            self.stt_engine.transcribe, source,
+            on_done=self._on_transcribe_done,
+            busy_text="Transcribing with Whisper..."
+        )
+
+    def _on_transcribe_done(self, result):
+        self.timeline.clear_subtitle_history()
+        self._cancel_gemini_handoff()
+        lines = self.subgen.from_segments(result.segments)
+        self.subtitle_lines = lines
+        self._line_audio_paths = []
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._preview_video_path = None
+        self.detected_language = result.language
+        self._show_dubbed_subtitles = False
+        self._ready_preview_signature = None
+        self._update_subtitle_overlay(0)
+        self._refresh_subtitle_table()
+        self.log(f"Transcription complete. Detected language: {result.language}. "
+                  f"{len(lines)} lines generated.")
+        QMessageBox.information(self, "បញ្ចប់ដោយជោគជ័យ ✅",
+                                 f"Transcription completed successfully!\n\n"
+                                 f"Language detected: {result.language}\n"
+                                 f"Lines generated: {len(lines)}")
+
+    # ================================================================== #
+    # 4. Translate all lines to Khmer
+    # ================================================================== #
+    def on_translate_all(self):
+        if not self.subtitle_lines:
+            self._warn("No subtitle lines to translate. Transcribe first.")
+            return
+        if self.translator is None:
+            self._warn("Translator unavailable. Install google-genai or requests and restart.")
+            return
+        self._cancel_gemini_handoff()
+        texts = [l.source_text for l in self.subtitle_lines]
+        source_lang = Translator.normalize_source_lang(self.detected_language or "auto")
+        self.log(f"Translating with source language: {source_lang}"
+                 + (f" (Whisper: {self.detected_language})" if self.detected_language else ""))
+        self._run_task(
+            self.translator.translate_batch, texts,
+            on_done=self._on_translate_all_done,
+            busy_text="Translating subtitles to Khmer...",
+            extra_kwargs={"source_lang": source_lang},
+        )
+
+    def _on_translate_all_done(self, khmer_texts):
+        success = 0
+        failed = 0
+        for line, khmer in zip(self.subtitle_lines, khmer_texts):
+            if Translator.is_valid_khmer_translation(line.source_text, khmer):
+                line.khmer_text = khmer
+                success += 1
+            else:
+                failed += 1
+        if success:
+            self._line_audio_paths = []
+            self._dubbed_audio_path = None
+            self._exported_video_path = None
+            self._preview_video_path = None
+            self._show_dubbed_subtitles = False
+            self._ready_preview_signature = None
+            if hasattr(self, "subtitle_overlay"):
+                self._update_subtitle_overlay(0)
+        self._refresh_subtitle_table()
+        msg = f"Lines translated: {success}"
+        if failed:
+            msg += f"\nLines failed: {failed}"
+        self.log(f"Translated {success}/{len(khmer_texts)} lines to Khmer.")
+        self.log(f"Translation engine: {self.translator.last_engine}")
+        if self.translator.last_warning:
+            self.log(self.translator.last_warning)
+        if failed:
+            self.log(f"{failed} line(s) could not be translated — try again or edit manually.")
+        if failed and not success:
+            detail = self.translator.last_warning or "No translation service returned Khmer. Check your connection or configure Gemini Flash in Settings."
+            QMessageBox.warning(self, "Translation Failed", msg + "\n\n" + detail)
+        elif failed:
+            QMessageBox.warning(self, "Translation Partially Completed", msg)
+        else:
+            QMessageBox.information(self, "បញ្ចប់ដោយជោគជ័យ ✅", "Translation completed!\n\n" + msg)
+
+    # ================================================================== #
+    # Gemini web: send every row, then import a validated Copy automatically.
+    # ================================================================== #
+    def on_translate_with_gemini(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._warn("Wait for the current operation to finish first.")
+            return
+        try:
+            handoff = GeminiHandoff.from_lines(self.subtitle_lines)
+        except GeminiHandoffError as exc:
+            self._warn(str(exc))
+            return
+        self._cancel_gemini_handoff()
+        self._gemini_handoff = handoff
+        prompt = handoff.prompt()
+        QApplication.clipboard().setText(prompt)
+        try:
+            self._gemini_bridge = GeminiManagedBrowser(handoff.request_id, prompt)
+        except (OSError, RuntimeError):
+            self._gemini_bridge = None
+            self.log("Could not start Gemini browser support. The complete prompt remains on the clipboard.")
+        if self._gemini_bridge:
+            bridge = self._gemini_bridge
+            self.destroyed.connect(lambda _=None, connection=bridge: connection.close())
+            self._gemini_bridge_timer.start()
+        self._set_gemini_waiting_status(
+            f"កំពុងបើក Gemini ដើម្បីបញ្ចូលអត្ថបទទាំង {len(handoff.rows)} ជួរ។ "
+            "បើត្រូវចូលគណនី សូមចូលគណនីក្នុង browser ដែលបើកមកនេះ។ "
+            "ពេលអត្ថបទចូល Gemini រួច ចុច Enter ដើម្បីបកប្រែទៅភាសាខ្មែរ។ "
+            "ពេលបកប្រែចប់ ចុច Copy លទ្ធផល JSON ពេញលេញ។"
+        )
+        if not self._gemini_bridge:
+            self._set_gemini_waiting_status("មិនអាចភ្ជាប់ browser បាន។ អត្ថបទទាំងអស់បាន Copy រួច អាចបើក Gemini ហើយចុច Ctrl+V និង Enter។")
+        self.log(f"Gemini: prepared all {len(handoff.rows)} rows. Press Enter in Gemini to translate into Khmer, then Copy the complete response.")
+
+    def _set_gemini_waiting_status(self, message):
+        self.gemini_status_label.show()
+        import html
+        self.gemini_status_label.setText(
+            html.escape(message) + ' <a href="setup">ជំនួយ Gemini</a> · <a href="manual">បើក Gemini ផ្ទាល់</a> · <a href="cancel">បោះបង់</a>'
+        )
+
+    def _on_gemini_link(self, link):
+        if link == "cancel":
+            self._cancel_gemini_handoff()
+            self.gemini_status_label.setText('បានបោះបង់ការរង់ចាំ។ <a href="setup">ជំនួយ Gemini</a>')
+        elif link == "setup":
+            self._show_gemini_browser_setup()
+        elif link == "manual":
+            QDesktopServices.openUrl(QUrl("https://gemini.google.com/app"))
+
+    def _show_gemini_browser_setup(self):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Gemini — automatic subtitle input")
+        dialog.setText(
+            "1. Click បកប្រែជាមួយ Gemini. The studio opens its own Chrome/Edge window.\n"
+            "2. Sign in to Gemini in that window if needed. Your sign-in is remembered there.\n"
+            "3. The studio fills all subtitle rows and verifies the complete text is in the input.\n"
+            "4. Press Enter yourself to translate into Khmer.\n"
+            "5. Copy Gemini's complete JSON response to import every row automatically.\n\n"
+            "No browser extension or Gemini API key is required. Keep the studio running. "
+            "The studio uses a separate browser profile and leaves your usual browser windows alone.\n\n"
+            "If your browser cannot connect, the full prompt is also on the clipboard. "
+            "Use Open Gemini manually, paste it with Ctrl+V, and press Enter."
+        )
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.exec()
+
+    def _check_gemini_bridge(self):
+        if not self._gemini_bridge or not self._gemini_handoff:
+            self._gemini_bridge_timer.stop()
+            return
+        state, detail = self._gemini_bridge.state
+        if state == self._gemini_bridge_last_state:
+            return
+        self._gemini_bridge_last_state = state
+        messages = {
+            "starting": "កំពុងបើក browser សម្រាប់ Gemini។",
+            "waiting_login": "សូមចូលគណនី Gemini ក្នុង browser ដែលបើកមក។ កម្មវិធីនឹងបញ្ចូលអត្ថបទទាំងអស់បន្ទាប់ពីចូលគណនី។",
+            "waiting_editor": "កំពុងរង់ចាំប្រអប់អត្ថបទ Gemini។ សូមបញ្ចប់ការចូលគណនី ឬផ្ទាំងស្វាគមន៍ក្នុង Gemini ប្រសិនបើមាន។",
+            "claimed": "Gemini បានភ្ជាប់។ កំពុងបញ្ចូលអត្ថបទទាំងអស់។",
+            "inserted": "អត្ថបទគ្រប់ជួរបានចូលប្រអប់ Gemini។ ចុច Enter ដើម្បីបកប្រែទៅខ្មែរ រួច Copy លទ្ធផល JSON ពេញលេញ។",
+            "submitted": "បានផ្ញើអត្ថបទទៅ Gemini។ ពេលបកប្រែចប់ ចុច Copy លទ្ធផល JSON ពេញលេញ ដើម្បីបញ្ចូលតារាងដោយស្វ័យប្រវត្តិ។",
+            "error": detail or "បញ្ចូលអត្ថបទដោយស្វ័យប្រវត្តិមិនបាន។ Paste អត្ថបទដែលបាន Copy ក្នុង Gemini រួចចុច Enter។",
+        }
+        if state in messages:
+            self._set_gemini_waiting_status(messages[state])
+
+    def _on_gemini_clipboard_changed(self):
+        if not self._gemini_handoff:
+            return
+        text = QApplication.clipboard().text()
+        if self._gemini_handoff.request_id in text:
+            self._gemini_candidate = text
+            self._gemini_clipboard_timer.start(150)
+
+    def _process_gemini_clipboard(self):
+        handoff = self._gemini_handoff
+        if not handoff:
+            return
+        if self._worker is not None or not self.subtitle_table.isEnabled():
+            self._gemini_clipboard_timer.start(500)
+            return
+        text = self._gemini_candidate
+        if text == self._gemini_last_checked:
+            return
+        self._gemini_last_checked = text
+        try:
+            translations = handoff.translations_from_clipboard(text)
+        except GeminiHandoffError as exc:
+            self._set_gemini_waiting_status(str(exc))
+            self.log("Gemini import: " + str(exc))
+            return
+        if translations is None:
+            return
+        if not handoff.matches(self.subtitle_lines):
+            self._cancel_gemini_handoff()
+            self.gemini_status_label.setText("តារាងបានផ្លាស់ប្ដូរតាំងពីផ្ញើទៅ Gemini។ ចុច បកប្រែជាមួយ Gemini ម្ដងទៀត។")
+            self.log("Gemini reply was not imported because the source rows or translations have changed.")
+            return
+        # Validate the entire reply first. Only translation text is assigned;
+        # original timestamps, ordering, source text and voice controls survive.
+        for row, (line, translated) in enumerate(zip(self.subtitle_lines, translations)):
+            if line.khmer_text != translated:
+                line.khmer_text = translated
+                self._invalidate_line_audio(row)
+        self._refresh_subtitle_table()
+        self._cancel_gemini_handoff()
+        message = f"បានបញ្ចូលការបកប្រែពី Gemini ទាំង {len(translations)} ជួរ ដោយរក្សាពេលវេលាដើម។"
+        self.gemini_status_label.setText(message + ' <a href="setup">ជំនួយ Gemini</a>')
+        self.log(message)
+
+    def _close_gemini_bridge(self):
+        if self._gemini_bridge:
+            self._gemini_bridge.close()
+            self._gemini_bridge = None
+
+    def _cancel_gemini_handoff(self):
+        if self._gemini_handoff:
+            self.gemini_status_label.setText('បានបញ្ចប់ការរង់ចាំ Gemini។ <a href="setup">ជំនួយ Gemini</a>')
+        self._gemini_handoff = None
+        self._gemini_candidate = ""
+        self._gemini_last_checked = None
+        self._gemini_bridge_last_state = None
+        self._gemini_clipboard_timer.stop()
+        self._gemini_bridge_timer.stop()
+        self._close_gemini_bridge()
+
+    # ================================================================== #
+    # 5. Generate voice for every subtitle line
+    # ================================================================== #
+    def on_generate_all_voices(self):
+        if not self.subtitle_lines:
+            self._warn("No subtitle lines available.")
+            return
+        self.refresh_api_key()
+        voice_label = self.voice_combo.currentText()
+        speed = self.speed_spin.value()
+        pitch = self.pitch_spin.value()
+
+        texts = [line.khmer_text or line.source_text for line in self.subtitle_lines]
+        self._voice_batch_settings = (voice_label, speed)
+        try:
+            generation_workers = int(db.get_setting("voice_generation_workers", str(DEFAULT_WORKERS)))
+        except (TypeError, ValueError):
+            generation_workers = DEFAULT_WORKERS
+        fn = generate_voice_batch
+        args = [texts, self.tts_engine, voice_label, speed, pitch]
+        options = {"max_workers": generation_workers}
+        if self.chk_auto_detect_speaker.isChecked():
+            from modules.speaker_detection import generate_detected_voices
+            source = self.audio_path or self.video_path
+            if not source:
+                self._warn("Import original video/audio to detect speakers, or turn off Auto Detect Speaker.")
+                return
+            fn = generate_detected_voices
+            args += [source, [(line.start, line.end) for line in self.subtitle_lines]]
+        else:
+            from modules.voice_catalog import VOICES
+            if any(line.voice in VOICES for line in self.subtitle_lines):
+                options["voice_labels"] = [line.voice if line.voice in VOICES else voice_label for line in self.subtitle_lines]
+        self._run_task(fn, *args, on_done=self._on_generate_all_done,
+                        extra_kwargs=options,
+                        busy_text="Generating Khmer AI voices...")
+
+    def _on_generate_all_done(self, result):
+        voice_label, speed = self._voice_batch_settings
+        for index, (line, path) in enumerate(zip(self.subtitle_lines, result.audio_paths)):
+            if path:
+                line.voice = result.voices[index] if getattr(result, "voices", []) else voice_label
+                line.speed = speed
+                line.status = "Generated"
+            elif index in result.errors:
+                line.status = ("Waiting — service unavailable" if index in result.deferred
+                               else "Failed — " + result.errors[index].splitlines()[0][:100])
+            else:
+                line.status = "Empty"
+            if getattr(result, "speakers", []):
+                line.speaker_id = result.speakers[index]
+        self._line_audio_paths = result.audio_paths
+        signature = self._current_dub_signature()
+        if (not result.errors and signature and signature == self._ready_preview_signature
+                and self._preview_video_path and os.path.isfile(self._preview_video_path)):
+            self._refresh_subtitle_table()
+            self.log(f"All {len(result.audio_paths)} voices and synchronized preview are already ready — reusing them.")
+            self._load_player(self._preview_video_path)
+            return
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._preview_video_path = None
+        self._refresh_subtitle_table()
+        count = sum(1 for path in result.audio_paths if path)
+        message = f"សំឡេងរួចរាល់៖ {count} បន្ទាត់ (ប្រើឡើងវិញ៖ {result.reused})។"
+        if result.recovered:
+            message += f" សង្គ្រោះស្វ័យប្រវត្តិ៖ {result.recovered} បន្ទាត់។"
+        self.log(message)
+        if result.errors:
+            failed_rows = sorted(result.errors)
+            def row_id(index):
+                return getattr(self.subtitle_lines[index], "index", index + 1)
+            failed = ", ".join(str(row_id(index)) for index in failed_rows[:12])
+            if len(failed_rows) > 12:
+                failed += f" … (+{len(failed_rows) - 12})"
+            waiting = len(result.deferred)
+            actual_failures = [i for i in failed_rows if i not in result.deferred]
+            first = actual_failures[0] if actual_failures else failed_rows[0]
+            reason = result.errors[first]
+            message += (f"\n\nបន្ទាត់ដែលមិនទាន់រួច៖ {len(failed_rows)} (កំពុងរង់ចាំ៖ {waiting})\n"
+                        f"ID: {failed}\n\nមូលហេតុ៖ {reason[:350]}\n\n"
+                        "ចុច Generate Voice ម្ដងទៀត ដើម្បីបន្តតែបន្ទាត់ដែលខ្វះ។\n"
+                        "សំឡេងដែលបានជោគជ័យត្រូវបានរក្សាទុករួច។")
+            for index, error in sorted(result.errors.items()):
+                item = self.subtitle_table.item(index, 8) if hasattr(self, "subtitle_table") else None
+                if item:
+                    item.setToolTip(error)
+            details = "\n\n".join(f"ID {row_id(index)}: {error}" for index, error in sorted(result.errors.items()))
+            if result.report_path:
+                self.log("Voice batch report: " + result.report_path)
+                details += "\n\nReport: " + result.report_path
+            dialog = QMessageBox(self)
+            dialog.setObjectName("voiceBatchDialog")
+            dialog.setWindowTitle("Voice Generation Incomplete")
+            dialog.setIcon(QMessageBox.Icon.Warning)
+            dialog.setTextFormat(Qt.TextFormat.PlainText)
+            dialog.setText(message)
+            dialog.setDetailedText(details)
+            dialog.exec()
+        elif count and self._auto_merge_if_ready():
+            return
+        else:
+            QMessageBox.information(self, "បញ្ចប់ដោយជោគជ័យ ✅", message)
+
+    def _auto_merge_if_ready(self):
+        """Continue only when every nonempty line has its current audio."""
+        if not self.video_path:
+            self.log("Voices ready. Import a video to merge and preview them.")
+            return False
+        paths = getattr(self, "_line_audio_paths", [])
+        required = [index for index, line in enumerate(self.subtitle_lines)
+                    if (line.khmer_text or line.source_text).strip()]
+        if not required or any(index >= len(paths) or not paths[index]
+                               or not os.path.isfile(paths[index]) for index in required):
+            return False
+        self.log("Voice generation ready — merging audio and preparing video preview automatically…")
+        self.on_merge_audio()
+        return True
+
+    # ================================================================== #
+    # 6. Merge audio (build dubbed track + mux into video)
+    # ================================================================== #
+    def on_merge_audio(self):
+        if not getattr(self, "_line_audio_paths", None):
+            self._warn("Generate voice for subtitle lines first.")
+            return
+        missing = [str(index + 1) for index, line in enumerate(self.subtitle_lines)
+                   if (line.khmer_text or line.source_text).strip()
+                   and (index >= len(self._line_audio_paths) or not self._line_audio_paths[index]
+                        or not os.path.isfile(self._line_audio_paths[index]))]
+        if missing:
+            self._warn("សំឡេងមិនទាន់រួចនៅបន្ទាត់៖ " + ", ".join(missing)
+                       + "\nចុច Generate Voice ដើម្បីបន្ត មុនពេល Merge Audio។")
+            return
+        if not self.video_path:
+            self._warn("No video imported.")
+            return
+
+        segments = [
+            (line.start, line.end, path)
+            for line, path in zip(self.subtitle_lines, self._line_audio_paths)
+            if path
+        ]
+        self._sync_row_map = [row for row, path in enumerate(self._line_audio_paths) if path]
+        self._run_task(
+            self._build_track_for_video, segments, self.video_path,
+            on_done=self._on_merge_audio_done,
+            busy_text="Merging dubbed audio clips..."
+        )
+
+    def _build_track_for_video(self, segments, video_path, progress_cb=None):
+        total_duration = self.video_proc.get_duration(video_path)
+        return self.video_proc.build_dubbed_track(segments, total_duration, progress_cb=progress_cb)
+
+    def _on_merge_audio_done(self, dubbed_audio_path):
+        self._dubbed_audio_path = dubbed_audio_path
+        self._exported_video_path = None
+        self._preview_video_path = None
+        for line, path in zip(self.subtitle_lines, self._line_audio_paths):
+            if path:
+                line.status = "Synchronized"
+        self._refresh_subtitle_table()
+        self.log(f"Dubbed audio track ready: {dubbed_audio_path}")
+        self._start_video_preview()
+
+    def _start_video_preview(self):
+        """Create a playable video with the new audio, without a save dialog."""
+        audio_path = getattr(self, "_dubbed_audio_path", None)
+        if not self.video_path or not audio_path or not os.path.isfile(audio_path):
+            self._warn("Import a video and merge its generated voices before previewing.")
+            return
+        self.player.stop()
+        directory = os.path.join(AUDIO_DIR, "previews")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"preview_{uuid.uuid4().hex}.mp4")
+        srt_path = os.path.splitext(path)[0] + ".srt"
+        try:
+            self.subgen.export_srt(self.subtitle_lines, srt_path, use_khmer=True, limit_to_next_start=True)
+        except (OSError, ValueError) as exc:
+            self._warn(f"Could not prepare synchronized preview subtitles: {exc}")
+            return
+        self._pending_preview_path = path
+        self._preview_files.add(path)
+        self._preview_files.add(srt_path)
+        burn = self.chk_burn_subtitles.isChecked()
+        if burn:
+            self._burned_caption_paths.add(os.path.abspath(path))
+        self._run_task(
+            self.video_proc.merge_audio_into_video, self.video_path, audio_path, path,
+            extra_kwargs={"burn_subtitles": burn, "srt_path": srt_path, "normalize_audio": False,
+                          **self._background_mix_kwargs(), **self._video_mask_kwargs(),
+                          **self._video_format_kwargs(), **self._timeline_mix_kwargs()},
+            on_done=self._on_video_preview_done,
+            busy_text="Preparing dubbed video preview…",
+        )
+
+    def _on_video_preview_done(self, path):
+        self._pending_preview_path = None
+        self._preview_video_path = path
+        self._ready_preview_signature = self._current_dub_signature()
+        if self.timeline.sound_clips:
+            self.timeline.audio_preview.mark_baked(path)
+        self._load_player(path)
+        self.log("Dubbed video ready — playing automatically.")
+        # The player has switched sources. Remove superseded preview files;
+        # files still held by Windows are retried on the next preview.
+        self._cleanup_preview_files(keep=path)
+
+    def _cleanup_preview_files(self, keep=None):
+        for path in list(self._preview_files):
+            if path == keep:
+                continue
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            self._preview_files.discard(path)
+            self._burned_caption_paths.discard(os.path.abspath(path))
+
+    # ================================================================== #
+    # 7. Preview dubbed
+    # ================================================================== #
+    def on_preview_dubbed(self):
+        if self.timeline.sound_clips and not self._dubbed_audio_path:
+            self._start_sound_preview()
+            return
+        # Priority 1: preview the fully exported video (video + dubbed audio)
+        if getattr(self, "_exported_video_path", None) and \
+                os.path.exists(self._exported_video_path):
+            self._load_player(self._exported_video_path)
+            self.log("Previewing exported dubbed video.")
+            return
+
+        path = getattr(self, "_preview_video_path", None)
+        if path and os.path.isfile(path):
+            self._load_player(path)
+            self.log("Previewing dubbed video.")
+            return
+
+        # A merged WAV alone has no video frames; mux a preview first.
+        path = getattr(self, "_dubbed_audio_path", None)
+        if path and os.path.exists(path):
+            self._start_video_preview()
+            return
+
+        if self.video_path and self.subtitle_lines:
+            self._start_sound_preview()
+            return
+        self._warn(
+            "Nothing to preview yet.\n\n"
+            "• Click 'Merge Audio' to build the dubbed track first.\n"
+            "• Or click 'Export Video' to create the full dubbed video."
+        )
+
+    def _load_player(self, path: str):
+        """Load a media file into the player and start playback."""
+        url = QUrl.fromLocalFile(os.path.abspath(path))
+        self.no_video_label.setText(f"Loading: {os.path.basename(path)}")
+        self.no_video_label.setStyleSheet("color:#8ea0bb; font-size:11px;")
+        self.player.setSource(url)
+        self._show_dubbed_subtitles = (
+            bool(self.subtitle_lines) and os.path.abspath(path) not in self._burned_caption_paths
+        )
+        self._update_subtitle_overlay(0)
+        self.player.play()
+
+    def _on_player_state_changed(self, state):
+        if self.player.error() != QMediaPlayer.Error.NoError:
+            return
+        name = self.player.source().fileName()
+        if not name:
+            return
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            label, color = "Playing", "#7ee787"
+        elif state == QMediaPlayer.PlaybackState.PausedState:
+            label, color = "Paused", "#8ea0bb"
+        else:
+            label, color = "Stopped", "#8ea0bb"
+        self.no_video_label.setText(f"{label}: {name}")
+        self.no_video_label.setStyleSheet(f"color:{color}; font-size:11px;")
+
+    def _on_player_error(self, error, message):
+        if error == QMediaPlayer.Error.NoError:
+            return
+        message = message or self.player.errorString() or "The video could not be played."
+        self.no_video_label.setText("Preview failed: " + message)
+        self.no_video_label.setStyleSheet("color:#e35d6a; font-size:11px;")
+        self.log("Video preview error: " + message)
+
+    def _update_playback_time(self, *_):
+        def timestamp(milliseconds):
+            seconds = max(0, milliseconds // 1000)
+            return f"{seconds // 60:02d}:{seconds % 60:02d}"
+        self.timeline_time_label.setText(
+            f"{timestamp(self.player.position())} / {timestamp(self.player.duration())}"
+        )
+        def clock(milliseconds):
+            seconds = max(0, milliseconds // 1000)
+            return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+        self.preview_time_label.setText(
+            f"{clock(self.player.position())} / {clock(self.player.duration())}"
+        )
+
+    def _update_subtitle_overlay(self, position_ms):
+        text = ""
+        if self._show_dubbed_subtitles and self._subtitle_starts:
+            position = position_ms / 1000.0
+            index = bisect.bisect_right(self._subtitle_starts, position) - 1
+            if index >= 0:
+                line = self._subtitle_order[index]
+                if line.start <= position < line.end:
+                    text = line.khmer_text or line.source_text
+        if self.subtitle_overlay.text() != text:
+            self.subtitle_overlay.setText(text)
+        self.subtitle_overlay.setVisible(bool(text))
+
+    def _on_caption_frame_changed(self):
+        size = self.video_widget.display_frame_size()
+        if size.isEmpty():
+            return
+        source = self.player.source().toLocalFile()
+        if self.video_path and source and os.path.abspath(source) == os.path.abspath(self.video_path):
+            self._caption_source_size = (size.width(), size.height())
+        masks = self._video_mask_kwargs().get("video_masks", ())
+        output_size = (size.width(), size.height())
+        source_size = self._caption_source_size or output_size
+        anchor = caption_anchor(masks, source_size, output_size, self.video_fit_combo.currentData())
+        stage = self.subtitle_overlay.parentWidget()
+        stage.caption_anchor = anchor
+        stage.update_captions()
+
+    def _on_caption_settings_changed(self, *_):
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        self.log("Subtitle setting updated. Preview Dubbed and Export Video use phrase-timed Khmer captions over Blur.")
+
+    def _current_dub_signature(self):
+        try:
+            paths = self._line_audio_paths
+            if not self.video_path or len(paths) != len(self.subtitle_lines):
+                return None
+            def file_signature(path):
+                if not path:
+                    return None
+                info = os.stat(path)
+                return [os.path.abspath(path), info.st_size, info.st_mtime_ns]
+            payload = [file_signature(self.video_path),
+                       [[line.start, line.end, line.source_text, line.khmer_text, file_signature(path)]
+                        for line, path in zip(self.subtitle_lines, paths)],
+                       self._background_mix_kwargs(), self._video_mask_kwargs(),
+                       self._video_format_kwargs(), self.chk_burn_subtitles.isChecked(),
+                       self._timeline_mix_kwargs(),
+                       [file_signature(clip.source) for clip in self.timeline.sound_clips]]
+            return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
+        except OSError:
+            return None
+
+    def _background_mix_kwargs(self):
+        if not self.chk_preserve_background.isChecked():
+            return {}
+        return {"preserve_background": True,
+                "background_volume": self.background_volume_spin.value() / 100.0}
+
+    def _timeline_mix_kwargs(self):
+        from dataclasses import asdict
+        clips = self.timeline.sound_clips
+        return {"sound_effects": [asdict(clip) for clip in clips]} if clips else {}
+
+    def _on_timeline_edited(self, subtitles_changed=False):
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        if subtitles_changed:
+            self._dubbed_audio_path = None
+            self._refresh_subtitle_table()
+        source = self.player.source().toLocalFile()
+        if source and os.path.abspath(source) in self.timeline.audio_preview.baked_sources and self.video_path:
+            position = self.player.position()
+            playing = self.player.isPlaying()
+            self._load_player(self.video_path)
+            self.player.setPosition(position)
+            if not playing:
+                self.player.pause()
+        self.timeline.audio_preview.sync()
+
+    def _start_sound_preview(self):
+        if not self.video_path:
+            self._warn("Import a video before previewing the sound timeline.")
+            return
+        directory = os.path.join(AUDIO_DIR, "previews")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, "sounds_" + uuid.uuid4().hex + ".mp4")
+        self._pending_preview_path = path
+        self._preview_files.add(path)
+        self.player.pause()
+        captions = {}
+        if self.subtitle_lines:
+            srt_path = os.path.splitext(path)[0] + ".srt"
+            try:
+                self.subgen.export_srt(self.subtitle_lines, srt_path, use_khmer=True, limit_to_next_start=True)
+            except (OSError, ValueError) as exc:
+                self._warn(f"Could not prepare subtitles: {exc}")
+                return
+            self._preview_files.add(srt_path)
+            burn = self.chk_burn_subtitles.isChecked()
+            captions = {"srt_path": srt_path, "burn_subtitles": burn}
+            if burn:
+                self._burned_caption_paths.add(os.path.abspath(path))
+        self._run_task(
+            self.video_proc.export_timeline_video, self.video_path, path,
+            extra_kwargs={**self._timeline_mix_kwargs(), **self._video_mask_kwargs(), **self._video_format_kwargs(), **captions},
+            on_done=self._on_video_preview_done, busy_text="Preparing sound timeline preview…",
+        )
+
+    def _video_mask_kwargs(self):
+        if not self.chk_video_masks.isChecked() or not self._video_masks:
+            return {}
+        return {"video_masks": [mask.to_dict() for mask in self._video_masks]}
+
+    def _video_format_kwargs(self):
+        size = self.video_format_picker.video_size
+        if size is None:
+            return {}
+        return {"video_size": size, "video_fit": self.video_fit_combo.currentData()}
+
+    def _on_video_format_changed(self, *_):
+        size = self.video_format_picker.video_size
+        self.video_fit_combo.setEnabled(size is not None)
+        self.video_format_summary.setText(
+            f"{size[0]} × {size[1]} px" if size else "Original video size"
+        )
+        self._on_background_settings_changed()
+        if self.video_path:
+            self._load_player(self.video_path)
+            self.player.pause()
+        self.log("Video size updated. Click Preview Size to view the result.")
+
+    def on_preview_video_format(self):
+        if self.timeline.sound_clips:
+            self.on_preview_dubbed()
+            return
+        if not self.video_path:
+            self._warn("Import a video before previewing its size.")
+            return
+        if self._dubbed_audio_path and os.path.isfile(self._dubbed_audio_path):
+            self._start_video_preview()
+            return
+        self.player.stop()
+        directory = os.path.join(AUDIO_DIR, "previews")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"format_{uuid.uuid4().hex}.mp4")
+        self._pending_preview_path = path
+        self._preview_files.add(path)
+        self._run_task(
+            self.video_proc.export_formatted_video, self.video_path, path,
+            extra_kwargs={**self._video_format_kwargs(), **self._video_mask_kwargs()},
+            on_done=self._on_format_preview_done, busy_text="Preparing video size preview…",
+        )
+
+    def _on_format_preview_done(self, path):
+        self._pending_preview_path = None
+        self._load_player(path)
+        self._cleanup_preview_files(keep=path)
+        self.log("Video size preview ready — playing with original audio.")
+
+    def on_export_video_format(self):
+        if self.timeline.sound_clips:
+            self.on_export_video()
+            return
+        if not self.video_path:
+            self._warn("Import a video before exporting.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export resized video (original audio)", "resized_output.mp4", "MP4 Video (*.mp4)"
+        )
+        if not path:
+            return
+        self._run_task(
+            self.video_proc.export_formatted_video, self.video_path, path,
+            extra_kwargs={**self._video_format_kwargs(), **self._video_mask_kwargs()},
+            on_done=self._on_masked_export_done, busy_text="Exporting resized video…",
+        )
+
+    def _on_mask_settings_changed(self, *_):
+        self.mask_summary.setText(
+            f"{len(self._video_masks)} region(s) • "
+            + ("enabled" if self.chk_video_masks.isChecked() else "disabled")
+        )
+        self._on_background_settings_changed()
+        # Show the source rather than leaving an outdated processed frame visible.
+        if self.video_path:
+            self._load_player(self.video_path)
+            self.player.pause()
+
+    def on_edit_video_masks(self):
+        if not self.video_path:
+            self._warn("Import a video before configuring subtitle or logo covers.")
+            return
+        self.player.pause()
+        dialog = VideoMaskDialog(self.video_proc, self.video_path, self._video_masks,
+                                 self.player.position() / 1000.0, self)
+        if dialog.exec() == VideoMaskDialog.DialogCode.Accepted:
+            self._video_masks = list(dialog.masks)
+            self.chk_video_masks.blockSignals(True)
+            self.chk_video_masks.setChecked(bool(self._video_masks))
+            self.chk_video_masks.blockSignals(False)
+            self._on_mask_settings_changed()
+            self.log(f"Updated {len(self._video_masks)} subtitle/logo cover region(s).")
+        dialog.deleteLater()
+
+    def on_export_masked_video(self):
+        if not self.video_path or not self._video_mask_kwargs():
+            self._warn("Import a video, add cover regions with Edit Masks, and enable them first.")
+            return
+        if self.timeline.sound_clips:
+            self.on_export_video()
+            return
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Export masked video (original audio)", "masked_output.mp4", "MP4 Video (*.mp4)"
+        )
+        if not out_path:
+            return
+        self._run_task(self.video_proc.export_masked_video, self.video_path, out_path,
+                       extra_kwargs={**self._video_mask_kwargs(), **self._video_format_kwargs()},
+                       on_done=self._on_masked_export_done,
+                       busy_text="Exporting video with subtitle/logo covers…")
+
+    def _on_masked_export_done(self, path):
+        db.save_export_record("mp4", path, self.project_id)
+        self._load_player(path)
+        self.log(f"Video exported with original audio: {path}")
+        QMessageBox.information(self, "Export complete", f"Video saved:\n{path}")
+
+    def _on_background_settings_changed(self, *_):
+        self.background_volume_spin.setEnabled(self.chk_preserve_background.isChecked())
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        if self._show_dubbed_subtitles:
+            self.player.stop()
+        self._show_dubbed_subtitles = False
+        self._update_subtitle_overlay(0)
+
+    def _on_voice_settings_changed(self, *_):
+        if not self.subtitle_lines:
+            return
+        self._line_audio_paths = []
+        self._ready_preview_signature = None
+        for line in self.subtitle_lines:
+            line.voice = ""
+            line.speaker_id = ""
+            line.status = "Pending — voice settings changed"
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._preview_video_path = None
+        self._show_dubbed_subtitles = False
+        self._update_subtitle_overlay(0)
+        self._refresh_subtitle_table()
+
+    def refresh_api_key(self):
+        if self._worker is None:
+            from modules.text_to_speech import KIRI_API_KEY
+            mode = db.get_setting("voice_generation_mode", "online") or "online"
+            if mode not in {"online", "auto"}:
+                mode = "online"
+            if self.tts_engine.engine != mode:
+                self.tts_engine.set_engine(mode)
+            key = db.get_setting("kiri_api_key", "") or KIRI_API_KEY
+            if self.tts_engine.api_key != key:
+                self.tts_engine.set_api_key(key)
+
+    # ================================================================== #
+    # 8. Export video
+    # ================================================================== #
+    def on_export_video(self):
+        dubbed_audio = getattr(self, "_dubbed_audio_path", None)
+        if not self.video_path or not (dubbed_audio or self.timeline.sound_clips or self.subtitle_lines):
+            self._warn("Import a video and add subtitles or audio before exporting.")
+            return
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Export dubbed video", "dubbed_output.mp4", "MP4 Video (*.mp4)"
+        )
+        if not out_path:
+            return
+
+        # Auto-export SRT alongside the video for subtitle burning
+        srt_path = None
+        if self.subtitle_lines:
+            srt_path = os.path.splitext(out_path)[0] + "_subtitles.srt"
+            try:
+                self.subgen.export_srt(self.subtitle_lines, srt_path, use_khmer=True, limit_to_next_start=True)
+                self.log(f"SRT exported for burn-in: {srt_path}")
+            except Exception as exc:
+                self._warn(f"Could not write synchronized subtitles: {exc}")
+                return
+
+        burn = self.chk_burn_subtitles.isChecked() and bool(srt_path)
+        self._pending_export_has_captions = burn
+
+        import functools
+        backend = self.video_proc.merge_audio_into_video if dubbed_audio else self.video_proc.export_timeline_video
+        fn = functools.partial(
+            backend,
+            srt_path=srt_path,
+            burn_subtitles=burn,
+            **(self._background_mix_kwargs() if dubbed_audio else {}),
+            **self._video_mask_kwargs(),
+            **self._video_format_kwargs(),
+            **self._timeline_mix_kwargs(),
+        )
+        self._run_task(
+            fn, *([self.video_path, dubbed_audio, out_path] if dubbed_audio else [self.video_path, out_path]),
+            on_done=self._on_export_video_done,
+            busy_text="Exporting final dubbed video" + (" with subtitles…" if burn else "…"),
+        )
+
+    def _on_export_video_done(self, final_path):
+        if self.timeline.sound_clips:
+            self.timeline.audio_preview.mark_baked(final_path)
+        if getattr(self, "_pending_export_has_captions", False):
+            self._burned_caption_paths.add(os.path.abspath(final_path))
+        else:
+            self._burned_caption_paths.discard(os.path.abspath(final_path))
+        self._exported_video_path = final_path   # used by Preview Dubbed
+        db.save_export_record("mp4", final_path, self.project_id)
+        if self.project_id:
+            db.update_project_status(self.project_id, "done")
+        self.log(f"Video export complete: {final_path}")
+        # Auto-load exported video into preview player
+        self._load_player(final_path)
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Export Complete")
+        dialog.setIcon(QMessageBox.Icon.NoIcon)
+        dialog.setTextFormat(Qt.TextFormat.RichText)
+        safe_path = html.escape(final_path)
+        dialog.setText(
+            "<div style='font-size:19px; font-weight:700; color:#f4f7ff;'>"
+            "Your dubbed video is ready</div>"
+            "<div style='margin-top:6px; color:#aab6cc;'>"
+            "The export finished successfully. You can preview it now or open its folder.</div>"
+            "<div style='margin-top:18px; padding:12px; background:#111827; "
+            "border:1px solid #303c50; border-radius:8px;'>"
+            "<span style='font-size:10px; font-weight:700; color:#8ea0bb;'>SAVED VIDEO</span><br>"
+            f"<span style='color:#dce7f8; font-family:Consolas, monospace;'>{safe_path}</span>"
+            "</div>"
+            "<div style='margin-top:14px; color:#aab6cc;'>"
+            "Use <b style='color:#dce7f8;'>Preview Dubbed</b> or <b style='color:#dce7f8;'>▶ Play</b> to watch.</div>"
+        )
+        dialog.setStyleSheet(
+            "QMessageBox { background:#1b2230; color:#e8edf7; }"
+            "QMessageBox QLabel#qt_msgbox_label { min-width:500px; padding:8px 4px; }"
+            "QMessageBox QPushButton { background:#367bf5; color:white; border:0; "
+            "border-radius:7px; padding:8px 20px; min-width:76px; font-weight:600; }"
+            "QMessageBox QPushButton:hover { background:#4c8cff; }"
+        )
+        open_folder = dialog.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton("Done", QMessageBox.ButtonRole.AcceptRole)
+        dialog.exec()
+        if dialog.clickedButton() is open_folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(final_path)))
+
+    # ================================================================== #
+    # 9. Upload SRT
+    # ================================================================== #
+    def on_upload_srt(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Upload SRT", "", "Subtitle Files (*.srt)")
+        if not path:
+            return
+        try:
+            lines = self.subgen.parse_srt(path)
+            self.timeline.clear_subtitle_history()
+            self._cancel_gemini_handoff()
+            self.subtitle_lines = lines
+            self._line_audio_paths = []
+            self._dubbed_audio_path = None
+            self._exported_video_path = None
+            self._preview_video_path = None
+            self._show_dubbed_subtitles = False
+            self._ready_preview_signature = None
+            self._update_subtitle_overlay(0)
+            self._refresh_subtitle_table()
+            self.log(f"Loaded {len(self.subtitle_lines)} subtitle lines from {path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "SRT Parse Error", str(exc))
+
+    # ================================================================== #
+    # Export SRT / TXT from current table
+    # ================================================================== #
+    def export_current_srt(self, use_khmer: bool = True):
+        if not self.subtitle_lines:
+            self._warn("No subtitles to export.")
+            return
+        out_path, _ = QFileDialog.getSaveFileName(self, "Export SRT", "subtitles.srt", "SRT (*.srt)")
+        if out_path:
+            self.subgen.export_srt(self.subtitle_lines, out_path, use_khmer=use_khmer)
+            db.save_export_record("srt", out_path, self.project_id)
+            self.log(f"SRT exported: {out_path}")
+
+    # ================================================================== #
+    # Search / Replace
+    # ================================================================== #
+    def on_search_subtitles(self):
+        query = self.search_box.text().strip().lower()
+        for row in range(self.subtitle_table.rowCount()):
+            item = self.subtitle_table.item(row, 2)
+            match = query in (item.text().lower() if item else "")
+            self.subtitle_table.setRowHidden(row, bool(query) and not match)
+
+    def on_replace_subtitles(self):
+        find = self.search_box.text()
+        replace = self.replace_box.text()
+        if not find:
+            return
+        for row, line in enumerate(self.subtitle_lines):
+            updated = line.khmer_text.replace(find, replace)
+            if updated != line.khmer_text:
+                line.khmer_text = updated
+                self._invalidate_line_audio(row)
+        self._refresh_subtitle_table()
+        self.log(f"Replaced '{find}' -> '{replace}' in Khmer subtitles.")
+
+    # ================================================================== #
+    # Save dubbed audio to file
+    # ================================================================== #
+    def on_save_dubbed_audio(self):
+        path = getattr(self, "_dubbed_audio_path", None)
+        if not path and not self.timeline.sound_clips:
+            self._warn("No dubbed audio track yet. Merge audio first.")
+            return
+        out_path, _ = QFileDialog.getSaveFileName(self, "Save Audio", "dubbed_audio.wav", "WAV (*.wav)")
+        if out_path:
+            if self.timeline.sound_clips:
+                from dataclasses import asdict
+                clips = [asdict(clip) for clip in self.timeline.sound_clips]
+                self._run_task(self._build_timeline_audio, clips, path, self.video_path, out_path,
+                               on_done=self._on_timeline_audio_saved, busy_text="Exporting timeline audio…")
+                return
+            import shutil
+            shutil.copy2(path, out_path)
+            db.save_export_record("wav", out_path, self.project_id)
+            self.log(f"Dubbed audio saved: {out_path}")
+
+    def _build_timeline_audio(self, clips, voice, video, output, progress_cb=None):
+        from modules.timeline_audio import render_sound_mix, validated_clips, media_has_audio
+        sounds = validated_clips(clips)
+        duration = max(self.video_proc.get_duration(video) if video else 0,
+                       self.video_proc.get_duration(voice) if voice else 0,
+                       max((clip.end for clip in sounds), default=0))
+        base = voice or (video if video and media_has_audio(self.video_proc.ffmpeg, video) else None)
+        return render_sound_mix(self.video_proc.ffmpeg, sounds, duration, output,
+                                base_audio=base, progress_cb=progress_cb)
+
+    def _on_timeline_audio_saved(self, output):
+        db.save_export_record("wav", output, self.project_id)
+        self.log("Timeline audio saved: " + output)
+
+    # ================================================================== #
+    # Table refresh
+    # ================================================================== #
+    def _refresh_subtitle_table(self):
+        self._subtitle_order = sorted(self.subtitle_lines, key=lambda line: line.start)
+        self._subtitle_starts = [line.start for line in self._subtitle_order]
+        self.subtitle_table.blockSignals(True)
+        self.subtitle_table.setRowCount(len(self.subtitle_lines))
+        for row, line in enumerate(self.subtitle_lines):
+            number_item = QTableWidgetItem(str(line.index))
+            number_item.setFlags(number_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            number_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            number_item.setToolTip(f"Subtitle ID: {line.index}")
+            self.subtitle_table.setItem(row, 0, number_item)
+            timeline = f"{line.start:.1f}s - {line.end:.1f}s"
+            timeline_item = QTableWidgetItem(timeline)
+            timeline_item.setFlags(timeline_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.subtitle_table.setItem(row, 1, timeline_item)
+            source_item = QTableWidgetItem(line.source_text)
+            source_item.setToolTip(line.source_text)
+            self.subtitle_table.setItem(row, 2, source_item)
+            khmer_item = QTableWidgetItem(line.khmer_text)
+            khmer_item.setToolTip(line.khmer_text)
+            self.subtitle_table.setItem(row, 3, khmer_item)
+            voice_item = QTableWidgetItem(line.voice)
+            voice_item.setToolTip((f"{line.speaker_id}\n" if line.speaker_id else "")
+                                  + "Double-click to choose this line's voice, or Default AI Voice.")
+            self.subtitle_table.setItem(row, 4, voice_item)
+            self.subtitle_table.setItem(row, 5, QTableWidgetItem(line.emotion))
+            self.subtitle_table.setItem(row, 6, QTableWidgetItem(f"{line.speed:.1f}x"))
+
+            btn_gen = QPushButton("Generate")
+            btn_gen.setProperty("class", "subtitleGenerateBtn")
+            btn_gen.setAccessibleName(f"Generate voice for subtitle {line.index}")
+            btn_gen.setToolTip(f"Generate voice for subtitle {line.index}")
+            btn_gen.ensurePolished()
+            btn_gen.setMinimumSize(btn_gen.sizeHint())
+            btn_gen.setMinimumWidth(btn_gen.sizeHint().width() + 12)
+            btn_gen.clicked.connect(lambda _, r=row: self._generate_single_line(r))
+            self.subtitle_table.setCellWidget(row, 7, btn_gen)
+
+            status_item = QTableWidgetItem(line.status)
+            status_item.setToolTip(line.status)
+            self.subtitle_table.setItem(row, 8, status_item)
+
+        self.subtitle_table.blockSignals(False)
+        self.subtitle_table.resizeColumnToContents(7)
+        self.subtitle_table.setColumnWidth(7, max(76, self.subtitle_table.columnWidth(7)))
+        self.subtitle_table.resizeRowsToContents()
+        self.timeline.set_subtitles(self.subtitle_lines)
+        source = self.player.source().toLocalFile()
+        if isinstance(source, str) and source:
+            self._show_dubbed_subtitles = os.path.abspath(source) not in self._burned_caption_paths
+            position = self.player.position()
+            if isinstance(position, (int, float)):
+                self._update_subtitle_overlay(position)
+
+    def _on_cell_edited(self, row, col):
+        if row >= len(self.subtitle_lines):
+            return
+        self._subtitle_row_resize_timer.start()
+        item = self.subtitle_table.item(row, col)
+        text = item.text() if item else ""
+        if col == 3:
+            self.subtitle_lines[row].khmer_text = text
+        elif col == 2:
+            self.subtitle_lines[row].source_text = text
+        elif col == 4:
+            from modules.voice_catalog import VOICES
+            if text and text not in VOICES:
+                self._warn("Enter an exact voice name from the AI Voice menu, or leave empty for the default.")
+                self._refresh_subtitle_table()
+                return
+            self.subtitle_lines[row].voice = text
+            self._invalidate_line_audio(row)
+        if col in (2, 3):
+            self._invalidate_line_audio(row)
+            self.timeline.canvas.update()
+
+    def _invalidate_line_audio(self, row):
+        paths = getattr(self, "_line_audio_paths", [])
+        if row < len(paths):
+            paths[row] = None
+        self.subtitle_lines[row].status = "Pending"
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._preview_video_path = None
+        self._ready_preview_signature = None
+        self._show_dubbed_subtitles = False
+        if hasattr(self, "subtitle_overlay"):
+            self._update_subtitle_overlay(0)
+
+    def _generate_single_line(self, row: int):
+        if row >= len(self.subtitle_lines):
+            return
+        line = self.subtitle_lines[row]
+        text = line.khmer_text or line.source_text
+        from modules.voice_catalog import VOICES
+        voice_label = line.voice if line.voice in VOICES else self.voice_combo.currentText()
+        speed = self.speed_spin.value()
+        pitch = self.pitch_spin.value()
+
+        if self.chk_auto_detect_speaker.isChecked() and not line.speaker_id:
+            from modules.speaker_detection import generate_detected_single
+            source = self.audio_path or self.video_path
+            if not source:
+                self._warn("Import original video/audio before detecting speakers.")
+                return
+            self._run_task(
+                generate_detected_single, [item.khmer_text or item.source_text for item in self.subtitle_lines],
+                row, self.tts_engine, self.voice_combo.currentText(), speed, pitch, source,
+                [(item.start, item.end) for item in self.subtitle_lines],
+                on_done=lambda res, r=row: self._on_single_line_done(r, res),
+                busy_text="Detecting speakers and generating the selected line…")
+            return
+        self._run_task(
+            generate_cached_voice, text, self.tts_engine, voice_label, speed, pitch,
+            on_done=lambda res, r=row: self._on_single_line_done(r, res),
+            busy_text=f"Generating voice for line {row + 1}...",
+            # No target_duration_sec — natural speed gives consistent pacing
+        )
+
+    def _on_single_line_done(self, row, result):
+        if not hasattr(self, "_line_audio_paths"):
+            self._line_audio_paths = [None] * len(self.subtitle_lines)
+        while len(self._line_audio_paths) < len(self.subtitle_lines):
+            self._line_audio_paths.append(None)
+        self._line_audio_paths[row] = result.file_path
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._preview_video_path = None
+        self.subtitle_lines[row].status = "Generated"
+        self.subtitle_lines[row].voice = result.voice
+        if result.speaker_id:
+            self.subtitle_lines[row].speaker_id = result.speaker_id
+        self._refresh_subtitle_table()
+        self.subtitle_table.setItem(row, 8, QTableWidgetItem("Generated"))
+        self.log(f"Line {row + 1} voice generated: {result.file_path}")
+        self._auto_merge_if_ready()
+
+    # ================================================================== #
+    # Generic background task runner
+    # ================================================================== #
+    def _run_task(self, fn, *args, on_done, busy_text="Working...", extra_kwargs=None):
+        self.video_proc.last_sync_issues = {}
+        self._set_toolbar_enabled(False)
+        self.log(busy_text)
+        if extra_kwargs:
+            import functools
+            fn = functools.partial(fn, **extra_kwargs)
+        worker = Worker(fn, *args)
+        self._worker = worker
+        outcome = {}
+        worker.progress.connect(self.log)
+        worker.finished_ok.connect(lambda result: outcome.update(result=result))
+        worker.failed.connect(lambda error: outcome.update(error=error))
+        # Start the next pipeline stage only after this QThread has stopped.
+        # Replacing its last reference from finished_ok can destroy a running
+        # QThread when Generate -> Merge -> Preview completes quickly.
+        worker.finished.connect(lambda: self._worker_completed(worker, outcome, on_done))
+        worker.start()
+
+    def _worker_completed(self, worker, outcome, on_done):
+        if self._worker is worker:
+            self._worker = None
+        worker.deleteLater()
+        if "error" in outcome:
+            self._task_failed(outcome["error"])
+        else:
+            self._task_finished(on_done, outcome["result"])
+
+    def _task_finished(self, on_done, result):
+        self._set_toolbar_enabled(True)
+        on_done(result)
+
+    def _task_failed(self, error_msg):
+        self._set_toolbar_enabled(True)
+        issues = getattr(self.video_proc, "last_sync_issues", {})
+        if isinstance(issues, dict) and issues:
+            for row, message in issues.items():
+                actual_row = self._sync_row_map[row] if row < len(self._sync_row_map) else row
+                if actual_row < len(self.subtitle_lines):
+                    self.subtitle_lines[actual_row].status = "Sync: " + message
+            self._refresh_subtitle_table()
+        if self._pending_preview_path:
+            try:
+                os.remove(self._pending_preview_path)
+            except OSError:
+                pass
+            self._preview_files.discard(self._pending_preview_path)
+            self._burned_caption_paths.discard(os.path.abspath(self._pending_preview_path))
+            self._pending_preview_path = None
+        summary = error_summary(error_msg)
+        self.log("ERROR: " + summary)
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Operation Failed")
+        dialog.setIcon(QMessageBox.Icon.Critical)
+        dialog.setText(summary)
+        dialog.setDetailedText(error_msg)
+        dialog.exec()
+
+    def _set_toolbar_enabled(self, enabled: bool):
+        self.timeline.toolbar.setEnabled(enabled)
+        self.timeline.canvas.setEnabled(enabled)
+        self.btn_export_masked_copy.setEnabled(enabled)
+        self.subtitle_table.setEnabled(enabled)
+        self.btn_replace.setEnabled(enabled)
+        for control in (self.voice_combo, self.speed_spin, self.pitch_spin):
+            control.setEnabled(enabled)
+        self.chk_preserve_background.setEnabled(enabled)
+        self.chk_burn_subtitles.setEnabled(enabled)
+        self.chk_auto_detect_speaker.setEnabled(enabled)
+        self.background_volume_spin.setEnabled(enabled and self.chk_preserve_background.isChecked())
+        for control in (self.chk_video_masks, self.btn_video_masks, self.btn_export_masked):
+            control.setEnabled(enabled)
+        for control in (self.video_format_picker, self.btn_preview_format, self.btn_export_format):
+            control.setEnabled(enabled)
+        self.video_fit_combo.setEnabled(enabled and self.video_format_picker.video_size is not None)
+        for b in (self.btn_import, self.btn_extract_audio, self.btn_transcribe, self.btn_translate,
+                  self.btn_translate_gemini,
+                  self.btn_generate_voice, self.btn_merge_audio, self.btn_preview_dub,
+                  self.btn_export_video, self.btn_upload_srt):
+            b.setEnabled(enabled)
+
+    def _warn(self, message: str):
+        QMessageBox.warning(self, "Khmer AI Voice Studio", message)

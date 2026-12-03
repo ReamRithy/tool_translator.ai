@@ -1,0 +1,46 @@
+# Khmer AI Voice Studio - Dependencies
+# Install with: pip install -r requirements.txt
+
+# ---- GUI ----
+PyQt6>=6.6.0
+
+# ---- Speech to Text ----
+faster-whisper>=1.0.0
+openai-whisper>=20231117          # fallback engine
+torch>=2.1.0                      # required by whisper / faster-whisper
+
+# ---- Translation ----
+google-genai>=1.30,<2
+langdetect>=1.0.9
+ctranslate2>=4.6,<5
+sentencepiece>=0.2,<0.3
+huggingface-hub>=1.31,<2
+
+# ---- Text to Speech ----
+transformers>=5.24,<6             # local MMS / Khmer TTS safetensors
+kaldi-native-fbank>=1.20,<2       # speaker embedding features
+onnxruntime>=1.17,<2              # local WeSpeaker inference
+scikit-learn>=1.2,<2              # speaker clustering
+soundfile>=0.12,<1                # local Khmer VITS WAV output
+edge-tts>=7.4.1,<8
+TTS>=0.22.0                       # Coqui TTS (optional, heavier install)
+pydub>=0.25.1
+
+# ---- Video / Audio processing ----
+imageio-ffmpeg>=0.5.1             # bundles ffmpeg binary if system ffmpeg missing
+ffmpeg-python>=0.2.0
+
+# ---- Export ----
+python-docx>=1.1.0
+reportlab>=4.1.0
+
+# ---- Utilities ----
+requests>=2.31.0
+websockets>=15,<17                 # direct Gemini browser connection
+numpy>=1.26.0
+
+# NOTE:
+# 1. System-level FFmpeg is still recommended: https://ffmpeg.org/download.html
+# 2. TTS (Coqui) and openai-whisper are large downloads (multi-GB with models).
+#    The app runs with faster-whisper + edge-tts + requests if you
+#    want a lighter install (see modules/*.py - they degrade gracefully).
