@@ -101,6 +101,7 @@ class SubtitlePage(QWidget):
         self.speed_spin.valueChanged.connect(self._on_voice_settings_changed)
         self.pitch_spin.valueChanged.connect(self._on_voice_settings_changed)
         self.chk_preserve_background.toggled.connect(self._on_background_settings_changed)
+        self.chk_preserve_original_gaps.toggled.connect(self._on_background_settings_changed)
         self.background_volume_spin.valueChanged.connect(self._on_background_settings_changed)
         self.chk_video_masks.toggled.connect(self._on_mask_settings_changed)
         self._gemini_clipboard_timer = QTimer(self)
@@ -226,7 +227,11 @@ class SubtitlePage(QWidget):
             self._warn("Translator unavailable. Install google-genai or requests and restart.")
             return
         self._cancel_gemini_handoff()
-        texts = [l.source_text for l in self.subtitle_lines]
+        texts = ["" if getattr(l, "keep_original_audio", False) else l.source_text
+                 for l in self.subtitle_lines]
+        if not any(text.strip() for text in texts):
+            self.log("All rows keep original audio; no translation needed.")
+            return
         source_lang = Translator.normalize_source_lang(self.detected_language or "auto")
         self.log(f"Translating with source language: {source_lang}"
                  + (f" (Whisper: {self.detected_language})" if self.detected_language else ""))
@@ -241,6 +246,8 @@ class SubtitlePage(QWidget):
         success = 0
         failed = 0
         for line, khmer in zip(self.subtitle_lines, khmer_texts):
+            if getattr(line, "keep_original_audio", False):
+                continue
             if Translator.is_valid_khmer_translation(line.source_text, khmer):
                 line.khmer_text = khmer
                 success += 1
@@ -396,6 +403,8 @@ class SubtitlePage(QWidget):
         # Validate the entire reply first. Only translation text is assigned;
         # original timestamps, ordering, source text and voice controls survive.
         for row, (line, translated) in enumerate(zip(self.subtitle_lines, translations)):
+            if line.keep_original_audio:
+                continue
             if line.khmer_text != translated:
                 line.khmer_text = translated
                 self._invalidate_line_audio(row)
@@ -433,7 +442,8 @@ class SubtitlePage(QWidget):
         speed = self.speed_spin.value()
         pitch = self.pitch_spin.value()
 
-        texts = [line.khmer_text or line.source_text for line in self.subtitle_lines]
+        texts = ["" if line.keep_original_audio else (line.khmer_text or line.source_text)
+                 for line in self.subtitle_lines]
         self._voice_batch_settings = (voice_label, speed)
         try:
             generation_workers = int(db.get_setting("voice_generation_workers", str(DEFAULT_WORKERS)))
@@ -442,7 +452,7 @@ class SubtitlePage(QWidget):
         fn = generate_voice_batch
         args = [texts, self.tts_engine, voice_label, speed, pitch]
         options = {"max_workers": generation_workers}
-        if self.chk_auto_detect_speaker.isChecked():
+        if self.chk_auto_detect_speaker.isChecked() and any(text.strip() for text in texts):
             from modules.speaker_detection import generate_detected_voices
             source = self.audio_path or self.video_path
             if not source:
@@ -451,9 +461,10 @@ class SubtitlePage(QWidget):
             fn = generate_detected_voices
             args += [source, [(line.start, line.end) for line in self.subtitle_lines]]
         else:
-            from modules.voice_catalog import VOICES
-            if any(line.voice in VOICES for line in self.subtitle_lines):
-                options["voice_labels"] = [line.voice if line.voice in VOICES else voice_label for line in self.subtitle_lines]
+            from modules.voice_catalog import available_voices
+            voices = available_voices()
+            if any(line.voice in voices for line in self.subtitle_lines):
+                options["voice_labels"] = [line.voice if line.voice in voices else voice_label for line in self.subtitle_lines]
         self._run_task(fn, *args, on_done=self._on_generate_all_done,
                         extra_kwargs=options,
                         busy_text="Generating Khmer AI voices...")
@@ -461,7 +472,9 @@ class SubtitlePage(QWidget):
     def _on_generate_all_done(self, result):
         voice_label, speed = self._voice_batch_settings
         for index, (line, path) in enumerate(zip(self.subtitle_lines, result.audio_paths)):
-            if path:
+            if getattr(line, "keep_original_audio", False):
+                line.status = "Original audio — no translation / AI voice"
+            elif path:
                 line.voice = result.voices[index] if getattr(result, "voices", []) else voice_label
                 line.speed = speed
                 line.status = "Generated"
@@ -532,8 +545,9 @@ class SubtitlePage(QWidget):
             return False
         paths = getattr(self, "_line_audio_paths", [])
         required = [index for index, line in enumerate(self.subtitle_lines)
-                    if (line.khmer_text or line.source_text).strip()]
-        if not required or any(index >= len(paths) or not paths[index]
+                    if not getattr(line, "keep_original_audio", False)
+                    and (line.khmer_text or line.source_text).strip()]
+        if (not required and not self.subtitle_lines) or any(index >= len(paths) or not paths[index]
                                or not os.path.isfile(paths[index]) for index in required):
             return False
         self.log("Voice generation ready — merging audio and preparing video preview automatically…")
@@ -548,7 +562,7 @@ class SubtitlePage(QWidget):
             self._warn("Generate voice for subtitle lines first.")
             return
         missing = [str(index + 1) for index, line in enumerate(self.subtitle_lines)
-                   if (line.khmer_text or line.source_text).strip()
+                   if not getattr(line, "keep_original_audio", False) and (line.khmer_text or line.source_text).strip()
                    and (index >= len(self._line_audio_paths) or not self._line_audio_paths[index]
                         or not os.path.isfile(self._line_audio_paths[index]))]
         if missing:
@@ -562,7 +576,7 @@ class SubtitlePage(QWidget):
         segments = [
             (line.start, line.end, path)
             for line, path in zip(self.subtitle_lines, self._line_audio_paths)
-            if path
+            if path and not line.keep_original_audio
         ]
         self._sync_row_map = [row for row, path in enumerate(self._line_audio_paths) if path]
         self._run_task(
@@ -573,7 +587,14 @@ class SubtitlePage(QWidget):
 
     def _build_track_for_video(self, segments, video_path, progress_cb=None):
         total_duration = self.video_proc.get_duration(video_path)
-        return self.video_proc.build_dubbed_track(segments, total_duration, progress_cb=progress_cb)
+        from modules.voice_catalog import PROFILE_PREFIX
+        custom = self.voice_combo.currentText().startswith(PROFILE_PREFIX) or any(
+            line.voice.startswith(PROFILE_PREFIX) for line in self.subtitle_lines
+        )
+        # Strong compression changes delivery and destroys the resemblance of
+        # a reference voice. Report crowded rows so their text/timing can be fixed.
+        options = {"max_tempo": 1.5} if custom else {}
+        return self.video_proc.build_dubbed_track(segments, total_duration, progress_cb=progress_cb, **options)
 
     def _on_merge_audio_done(self, dubbed_audio_path):
         self._dubbed_audio_path = dubbed_audio_path
@@ -734,7 +755,7 @@ class SubtitlePage(QWidget):
             if index >= 0:
                 line = self._subtitle_order[index]
                 if line.start <= position < line.end:
-                    text = line.khmer_text or line.source_text
+                    text = line.source_text if line.keep_original_audio else (line.khmer_text or line.source_text)
         if self.subtitle_overlay.text() != text:
             self.subtitle_overlay.setText(text)
         self.subtitle_overlay.setVisible(bool(text))
@@ -771,7 +792,7 @@ class SubtitlePage(QWidget):
                 info = os.stat(path)
                 return [os.path.abspath(path), info.st_size, info.st_mtime_ns]
             payload = [file_signature(self.video_path),
-                       [[line.start, line.end, line.source_text, line.khmer_text, file_signature(path)]
+                       [[line.start, line.end, line.source_text, line.khmer_text, line.keep_original_audio, file_signature(path)]
                         for line, path in zip(self.subtitle_lines, paths)],
                        self._background_mix_kwargs(), self._video_mask_kwargs(),
                        self._video_format_kwargs(), self.chk_burn_subtitles.isChecked(),
@@ -782,10 +803,24 @@ class SubtitlePage(QWidget):
             return None
 
     def _background_mix_kwargs(self):
-        if not self.chk_preserve_background.isChecked():
-            return {}
-        return {"preserve_background": True,
-                "background_volume": self.background_volume_spin.value() / 100.0}
+        options = {}
+        originals = [(line.start, line.end) for line in self.subtitle_lines
+                     if line.keep_original_audio and line.end != line.start]
+        if originals:
+            options["original_audio_ranges"] = originals
+        if self.chk_preserve_background.isChecked():
+            options.update(preserve_background=True,
+                           background_volume=self.background_volume_spin.value() / 100.0)
+            from modules.voice_catalog import PROFILE_PREFIX
+            if self.voice_combo.currentText().startswith(PROFILE_PREFIX) or any(
+                    line.voice.startswith(PROFILE_PREFIX) for line in self.subtitle_lines):
+                options["duck_background"] = True
+            if self.chk_preserve_original_gaps.isChecked():
+                options["dialogue_intervals"] = [(line.start, line.end) for line in self.subtitle_lines
+                                                  if not line.keep_original_audio
+                                                  and line.end != line.start
+                                                  and (line.khmer_text or line.source_text).strip()]
+        return options
 
     def _timeline_mix_kwargs(self):
         from dataclasses import asdict
@@ -959,6 +994,7 @@ class SubtitlePage(QWidget):
 
     def _on_background_settings_changed(self, *_):
         self.background_volume_spin.setEnabled(self.chk_preserve_background.isChecked())
+        self.chk_preserve_original_gaps.setEnabled(self.chk_preserve_background.isChecked())
         self._ready_preview_signature = None
         self._preview_video_path = None
         self._exported_video_path = None
@@ -994,6 +1030,26 @@ class SubtitlePage(QWidget):
             key = db.get_setting("kiri_api_key", "") or KIRI_API_KEY
             if self.tts_engine.api_key != key:
                 self.tts_engine.set_api_key(key)
+
+    def _refresh_my_voice_combo(self):
+        if self._worker is not None:
+            return
+        from modules.voice_catalog import available_voices
+        previous = self.voice_combo.currentText()
+        labels = list(available_voices())
+        if labels == [self.voice_combo.itemText(i) for i in range(self.voice_combo.count())]:
+            return
+        self.voice_combo.blockSignals(True)
+        self.voice_combo.clear()
+        self.voice_combo.addItems(labels)
+        self.voice_combo.setCurrentIndex(max(0, self.voice_combo.findText(previous)))
+        self.voice_combo.blockSignals(False)
+        if previous != self.voice_combo.currentText():
+            self._on_voice_settings_changed()
+
+    def showEvent(self, event):
+        self._refresh_my_voice_combo()
+        super().showEvent(event)
 
     # ================================================================== #
     # 8. Export video
@@ -1199,7 +1255,12 @@ class SubtitlePage(QWidget):
             timeline_item.setFlags(timeline_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.subtitle_table.setItem(row, 1, timeline_item)
             source_item = QTableWidgetItem(line.source_text)
-            source_item.setToolTip(line.source_text)
+            source_item.setFlags(source_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            source_item.setCheckState(Qt.CheckState.Checked if line.keep_original_audio else Qt.CheckState.Unchecked)
+            source_item.setToolTip(
+                "ធីកដើម្បីរក្សាសំឡេងដើម មិនបកប្រែ និងមិនបង្កើតសំឡេង AI។\n"
+                "Checked: keep original sound (skip translation and AI voice).\n" + line.source_text
+            )
             self.subtitle_table.setItem(row, 2, source_item)
             khmer_item = QTableWidgetItem(line.khmer_text)
             khmer_item.setToolTip(line.khmer_text)
@@ -1212,6 +1273,7 @@ class SubtitlePage(QWidget):
             self.subtitle_table.setItem(row, 6, QTableWidgetItem(f"{line.speed:.1f}x"))
 
             btn_gen = QPushButton("Generate")
+            btn_gen.setEnabled(not line.keep_original_audio)
             btn_gen.setProperty("class", "subtitleGenerateBtn")
             btn_gen.setAccessibleName(f"Generate voice for subtitle {line.index}")
             btn_gen.setToolTip(f"Generate voice for subtitle {line.index}")
@@ -1221,8 +1283,9 @@ class SubtitlePage(QWidget):
             btn_gen.clicked.connect(lambda _, r=row: self._generate_single_line(r))
             self.subtitle_table.setCellWidget(row, 7, btn_gen)
 
-            status_item = QTableWidgetItem(line.status)
-            status_item.setToolTip(line.status)
+            status = "Original audio — no translation / AI voice" if line.keep_original_audio else line.status
+            status_item = QTableWidgetItem(status)
+            status_item.setToolTip(status)
             self.subtitle_table.setItem(row, 8, status_item)
 
         self.subtitle_table.blockSignals(False)
@@ -1246,10 +1309,17 @@ class SubtitlePage(QWidget):
         if col == 3:
             self.subtitle_lines[row].khmer_text = text
         elif col == 2:
+            keep_original = item.checkState() == Qt.CheckState.Checked
+            if self.subtitle_lines[row].keep_original_audio != keep_original:
+                self.subtitle_lines[row].keep_original_audio = keep_original
+                self._cancel_gemini_handoff()
+                self._invalidate_line_audio(row)
+                self._refresh_subtitle_table()
+                return
             self.subtitle_lines[row].source_text = text
         elif col == 4:
-            from modules.voice_catalog import VOICES
-            if text and text not in VOICES:
+            from modules.voice_catalog import available_voices
+            if text and text not in available_voices():
                 self._warn("Enter an exact voice name from the AI Voice menu, or leave empty for the default.")
                 self._refresh_subtitle_table()
                 return
@@ -1276,9 +1346,12 @@ class SubtitlePage(QWidget):
         if row >= len(self.subtitle_lines):
             return
         line = self.subtitle_lines[row]
+        if line.keep_original_audio:
+            self.log(f"Subtitle {line.index}: keeping original audio; no AI voice needed.")
+            return
         text = line.khmer_text or line.source_text
-        from modules.voice_catalog import VOICES
-        voice_label = line.voice if line.voice in VOICES else self.voice_combo.currentText()
+        from modules.voice_catalog import available_voices
+        voice_label = line.voice if line.voice in available_voices() else self.voice_combo.currentText()
         speed = self.speed_spin.value()
         pitch = self.pitch_spin.value()
 
@@ -1289,7 +1362,8 @@ class SubtitlePage(QWidget):
                 self._warn("Import original video/audio before detecting speakers.")
                 return
             self._run_task(
-                generate_detected_single, [item.khmer_text or item.source_text for item in self.subtitle_lines],
+                generate_detected_single, ["" if item.keep_original_audio else (item.khmer_text or item.source_text)
+                                           for item in self.subtitle_lines],
                 row, self.tts_engine, self.voice_combo.currentText(), speed, pitch, source,
                 [(item.start, item.end) for item in self.subtitle_lines],
                 on_done=lambda res, r=row: self._on_single_line_done(r, res),
@@ -1390,6 +1464,7 @@ class SubtitlePage(QWidget):
         for control in (self.voice_combo, self.speed_spin, self.pitch_spin):
             control.setEnabled(enabled)
         self.chk_preserve_background.setEnabled(enabled)
+        self.chk_preserve_original_gaps.setEnabled(enabled and self.chk_preserve_background.isChecked())
         self.chk_burn_subtitles.setEnabled(enabled)
         self.chk_auto_detect_speaker.setEnabled(enabled)
         self.background_volume_spin.setEnabled(enabled and self.chk_preserve_background.isChecked())

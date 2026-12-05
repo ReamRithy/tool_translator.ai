@@ -143,9 +143,6 @@ class VideoProcessor:
                 self.last_sync_issues = exc.issues
                 raise VideoProcessorError(str(exc)) from exc
 
-        if not segments:
-            raise VideoProcessorError("No audio segments to merge.")
-
         if not math.isfinite(total_duration) or total_duration < 0:
             raise VideoProcessorError("Invalid video duration.")
         if any(not math.isfinite(start) or start < 0 for start, _ in segments):
@@ -233,7 +230,9 @@ class VideoProcessor:
                                 preserve_background: bool = False,
                                 background_volume: float = 0.5,
                                 video_masks=None, video_size=None,
-                                video_fit="fit", sound_effects=None) -> str:
+                                video_fit="fit", sound_effects=None,
+                                dialogue_intervals=None, original_audio_ranges=None,
+                                duck_background: bool = False) -> str:
         """
         Mux dubbed audio into the video, optionally burning Khmer subtitles.
 
@@ -242,6 +241,9 @@ class VideoProcessor:
         preserve_background : remove original vocals with Demucs, then mix its
                               background stem with the dubbed voice
         background_volume : background gain from 0 (muted) to 1 (original level)
+        dialogue_intervals : restore source sounds outside these dubbed windows (None disables)
+        original_audio_ranges : explicitly keep source audio in these windows
+        duck_background : gently lower the sound bed while narration speaks
         video_masks : normalized blur/solid rectangles applied before new captions
         video_size : optional (width, height) canvas in square pixels; None keeps source size
         video_fit : fit adds black bars; fill crops the center to cover the canvas
@@ -260,6 +262,12 @@ class VideoProcessor:
                 raise VideoProcessorError("Choose an exported video different from the source sound files.")
         if not math.isfinite(background_volume) or not 0 <= background_volume <= 1:
             raise VideoProcessorError("Background volume must be between 0 and 1.")
+        from modules.original_audio import validated_ranges, restore_original_audio
+        try:
+            dialogue_intervals = validated_ranges(dialogue_intervals) if dialogue_intervals is not None else None
+            original_audio_ranges = validated_ranges(original_audio_ranges or ())
+        except (TypeError, ValueError) as exc:
+            raise VideoProcessorError(str(exc)) from exc
         masks = validated_masks(video_masks)
         from modules.video_formats import video_size_filters
         sizing_filters = video_size_filters(video_size, video_fit)
@@ -302,7 +310,7 @@ class VideoProcessor:
                 raise VideoProcessorError("Could not read the video or dubbed audio duration.")
             target_duration = max(video_duration, audio_duration)
             background_path = None
-            if preserve_background and background_volume > 0:
+            if preserve_background and background_volume > 0 and dialogue_intervals != []:
                 from modules.background_audio import separate_background, BackgroundAudioError
                 try:
                     background_path = separate_background(
@@ -310,6 +318,19 @@ class VideoProcessor:
                     )
                 except BackgroundAudioError as exc:
                     raise VideoProcessorError(str(exc)) from exc
+            if (dialogue_intervals is not None or original_audio_ranges) and (
+                    not preserve_background or background_volume > 0):
+                try:
+                    background_path = restore_original_audio(
+                        video_path, background_path, self.ffmpeg,
+                        os.path.join(temporary, "preserved.wav"), video_duration,
+                        dialogue_intervals=dialogue_intervals, original_ranges=original_audio_ranges,
+                        progress_cb=progress_cb,
+                    )
+                except ValueError as exc:
+                    raise VideoProcessorError(str(exc)) from exc
+                if not preserve_background:
+                    background_volume = 1.0
             video_filters = list(sizing_filters)
 
             # Escape Windows path separators for ffmpeg filter syntax
@@ -349,13 +370,19 @@ class VideoProcessor:
             audio_map = "1:a:0"
             if background_path:
                 audio_map = "[mixed]"
+                voice_graph = (f"[1:a:0]{af},asplit=2[voice][sidechain];" if duck_background
+                               else f"[1:a:0]{af}[voice];")
+                duck_graph = ("[background][sidechain]sidechaincompress=threshold=0.03:ratio=4:"
+                              "attack=15:release=250:makeup=1:link=average[ducked];"
+                              if duck_background else "")
+                bed_label = "ducked" if duck_background else "background"
                 audio_args = ["-filter_complex",
-                              f"[1:a:0]{af}[voice];"
+                              voice_graph +
                               f"[2:a:0]volume={background_volume:.6f},"
-                              f"apad=whole_dur={target_duration:.6f}[background];"
-                              "[voice][background]amix=inputs=2:duration=longest:"
+                              f"apad=whole_dur={target_duration:.6f}[background];" + duck_graph +
+                              f"[voice][{bed_label}]amix=inputs=2:duration=longest:"
                               "dropout_transition=0:normalize=0,"
-                              "alimiter=limit=0.95:level=0:latency=1[mixed]"]
+                              f"alimiter=limit={0.89 if duck_background else 0.95}:level=0:latency=1[mixed]"]
             video_map = "0:v:0"
             if masks:
                 graph = mask_filter_graph(masks, video_filters)

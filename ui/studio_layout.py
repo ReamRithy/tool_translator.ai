@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
 )
 
 from modules.speech_to_text import MODEL_SIZES
-from modules.text_to_speech import VOICE_PRESETS
+from modules.voice_catalog import available_voices
 from ui.video_preview import VideoPreview
 from ui.video_format_picker import VideoFormatPicker
 from ui.studio_widgets import SubtitleTable, PreviewStage, ConsoleScrollBar, VideoBadge
@@ -210,6 +210,7 @@ def build_studio_ui(page):
     table.setMinimumHeight(240)
     table.setHorizontalHeaderLabels(["ID", "Timeline", "Source Text", "Khmer Translation",
                                      "Voice", "Emotion", "Speed", "Generate", "Status"])
+    table.horizontalHeaderItem(2).setToolTip("Tick a row's checkbox to keep original audio without translation or AI voice.")
     header = table.horizontalHeader()
     header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -275,8 +276,8 @@ def build_studio_ui(page):
     page.voice_combo = QComboBox()
     page.voice_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     page.voice_combo.setMinimumContentsLength(10)
-    page.voice_combo.addItems(list(VOICE_PRESETS))
-    page.voice_combo.setMaxVisibleItems(2)
+    page.voice_combo.addItems(list(available_voices()))
+    page.voice_combo.setMaxVisibleItems(8)
     for text, combo in (("STT Model:", page.model_combo), ("AI Voice:", page.voice_combo)):
         row = _row(6)
         label = QLabel(text)
@@ -319,13 +320,21 @@ def build_studio_ui(page):
     voice_layout.addWidget(page.chk_burn_subtitles)
     rail_layout.addWidget(voice)
 
-    background, background_layout = _panel("studioBackgroundPanel", "🔊 Background Audio (AI)", 5)
+    background, background_layout = _panel("studioBackgroundPanel", "🔊 Background Audio (AI)", 3)
     background_layout.setContentsMargins(11, 6, 11, 10)
     background.setFixedHeight(144)
     page.chk_preserve_background = QCheckBox("Keep Background Music Sounds (AI)")
     page.chk_preserve_background.setChecked(True)
     page.chk_preserve_background.setToolTip("Use AI to reduce the original dialogue while keeping music and sound effects.")
     background_layout.addWidget(page.chk_preserve_background)
+    page.chk_preserve_original_gaps = QCheckBox("Keep Fight / Reaction Sounds")
+    page.chk_preserve_original_gaps.setChecked(True)
+    page.chk_preserve_original_gaps.setToolTip(
+        "រក្សាសំឡេងប្រយុទ្ធ ស្រែក សើច យំ នៅចន្លោះការសន្ទនា។\n"
+        "Keep original audio outside dialogue timestamps. During dialogue, use AI background.\n"
+        "For a specific row, tick its Source checkbox to skip translation and AI voice."
+    )
+    background_layout.addWidget(page.chk_preserve_original_gaps)
     volume_row = _row()
     volume_row.addWidget(QLabel("Background Volume:"), 1)
     page.background_volume_spin = QDoubleSpinBox()
@@ -338,7 +347,7 @@ def build_studio_ui(page):
     page.background_volume_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
     volume_row.addWidget(page.background_volume_spin)
     background_layout.addLayout(volume_row)
-    note = QLabel("AI reduces original voices; results vary\nby video.")
+    note = QLabel("Source checkbox: keep original sound.")
     note.setProperty("studioNote", True)
     background_layout.addWidget(note)
     rail_layout.addWidget(background)

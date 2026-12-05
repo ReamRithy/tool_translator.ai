@@ -13,6 +13,7 @@ from time import monotonic, sleep
 import weakref
 
 from modules.speech_retry import VoiceRetryPolicy
+from modules.voice_catalog import profile_cache_identity
 from modules.text_to_speech import (
     AUDIO_DIR,
     SpeechServiceUnavailable,
@@ -82,12 +83,15 @@ def _cache_key(text, voice_label, speed, pitch, engine, mode, api_key, rejected_
         from modules.azure_speech import credentials
         az_key, az_region = credentials()
         key_hash = hashlib.sha256(f"{az_region}:{az_key}".encode("utf-8")).hexdigest()[:12]
-    ext = ".wav" if engine in {"khmer-vits", "azure-tts"} else ".mp3"
+    identity = profile_cache_identity(voice_label)
+    ext = ".wav" if engine in {"khmer-vits", "azure-tts", "openvoice-clone", "seed-vc-clone"} else ".mp3"
     payload = "|".join([
         f"v{CACHE_VERSION}", text, voice_label,
         f"{float(speed):.3f}", f"{float(pitch):.2f}",
         engine, mode, key_hash,
     ])
+    if identity:
+        payload += "|" + identity
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
     return f"{digest}{ext}", ext
 
@@ -187,6 +191,10 @@ def generate_voice_batch(
         engines = {tts.effective_engine(label) if isinstance(tts, TextToSpeech) else getattr(tts, "engine", "edge-tts") for _, label, _, _, _ in pending}
 
         def _service_limit() -> int:
+            if "seed-vc-clone" in engines:
+                return 1
+            if "openvoice-clone" in engines:
+                return min(worker_cap, 2)
             if engines == {"khmer-vits"}:
                 from modules.khmer_vits import max_parallel_requests
                 return min(worker_cap, max_parallel_requests())

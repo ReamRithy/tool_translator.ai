@@ -71,6 +71,7 @@ class VoiceProfileDialogTests(unittest.TestCase):
         saved = self.database.save_voice_profile.call_args.kwargs
         self.assertEqual(saved["sample_path"], self.dialog._sample_path)
         self.assertEqual(saved["pitch_offset"], 0)
+        self.assertEqual(saved["base_engine"], "khmer-vits")
         self.assertTrue(self.dialog.btn_upload.isEnabled())
 
     def test_kiri_save_waits_for_server_and_stores_returned_id(self):

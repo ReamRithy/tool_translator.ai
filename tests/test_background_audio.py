@@ -163,6 +163,21 @@ class BackgroundAudioTests(unittest.TestCase):
                 )
             separate.assert_not_called()
 
+    def test_narration_ducks_background_and_scene_gaps_recover(self):
+        video = self.make_video()
+        output = self.root/"ducked.mp4"
+        with patch("modules.background_audio.separate_background",return_value=str(self.background)):
+            self.processor.merge_audio_into_video(
+                video,str(self.dub),str(output),burn_subtitles=False,normalize_audio=False,
+                preserve_background=True,background_volume=.5,duck_background=True,
+            )
+        samples=self.decode(output)
+        during=self.amplitude(samples,880,.15,.5)
+        gap=self.amplitude(samples,880,1.2,1.7)
+        self.assertGreater(self.amplitude(samples,440,.15,.5),.1)
+        self.assertLess(during,gap*.6)
+        self.assertAlmostEqual(gap,.075,delta=.008)
+
     def test_background_does_not_cut_voice_that_extends_past_video(self):
         video = self.make_video()
         write_audio(self.dub, tone(3, 440))
@@ -204,6 +219,54 @@ class BackgroundAudioTests(unittest.TestCase):
         for gain in (-.1, 1.1, float("nan")):
             with self.assertRaisesRegex(VideoProcessorError, "Background volume"):
                 self.processor.merge_audio_into_video("unused.mp4", str(self.dub), background_volume=gain)
+
+    def test_original_reactions_return_in_gaps_without_doubling_background(self):
+        # Source contains dialogue/reactions (330 Hz) AND music (880 Hz).
+        write_audio(self.source, tone(2, 330) + tone(2, 880))
+        video = self.make_video()
+        output = self.root / "reactions.mp4"
+        with patch("modules.background_audio.separate_background", return_value=str(self.background)):
+            self.processor.merge_audio_into_video(
+                video, str(self.dub), str(output), burn_subtitles=False, normalize_audio=False,
+                preserve_background=True, background_volume=.5, dialogue_intervals=[(0, .6)],
+            )
+        samples = self.decode(output)
+        self.assertLess(self.amplitude(samples, 330), .003)  # original dialogue removed
+        self.assertGreater(self.amplitude(samples, 440), .1)  # Khmer voice retained
+        self.assertGreater(self.amplitude(samples, 330, 1, 1.5), .06)  # original reaction restored
+        self.assertAlmostEqual(self.amplitude(samples, 880),
+                               self.amplitude(samples, 880, 1, 1.5), delta=.008)
+
+    def test_selected_original_row_works_with_background_disabled(self):
+        video = self.make_video()
+        output = self.root / "selected_original.mp4"
+        with patch("modules.background_audio.separate_background") as separator:
+            self.processor.merge_audio_into_video(
+                video, str(self.dub), str(output), burn_subtitles=False, normalize_audio=False,
+                original_audio_ranges=[(.8, 1.6)],
+            )
+        separator.assert_not_called()
+        samples = self.decode(output)
+        self.assertGreater(self.amplitude(samples, 330, 1, 1.5), .12)
+        self.assertLess(self.amplitude(samples, 330, .1, .5), .003)
+        self.assertLess(self.amplitude(samples, 330, 1.7, 1.9), .003)
+
+    def test_all_original_rows_need_no_tts_audio(self):
+        video = self.make_video()
+        silence = self.processor.build_dubbed_track([], 2, str(self.root / "silence.wav"))
+        output = self.root / "all_original.mp4"
+        self.processor.merge_audio_into_video(video, silence, str(output), burn_subtitles=False,
+                                              normalize_audio=False, dialogue_intervals=[])
+        self.assertGreater(self.amplitude(self.decode(output), 330), .12)
+
+    def test_invalid_original_ranges_preserve_previous_export(self):
+        output = self.root / "previous.mp4"
+        output.write_bytes(b"previous")
+        for ranges in ([(-1, 2)], [(1, 1)], [(float("nan"), 2)]):
+            with self.assertRaises(VideoProcessorError):
+                self.processor.merge_audio_into_video("unused.mp4", str(self.dub), str(output),
+                                                      original_audio_ranges=ranges)
+        self.assertEqual(output.read_bytes(), b"previous")
 
 
 if __name__ == "__main__":

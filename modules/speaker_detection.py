@@ -149,11 +149,21 @@ def detect_speakers(media_path, timings, progress_cb=None):
     return speakers
 
 
+def _detect_dialogue_speakers(texts, media_path, timings, progress_cb):
+    indices = [index for index, text in enumerate(texts) if text.strip()]
+    speakers = [""] * len(texts)
+    if indices:
+        detected = detect_speakers(media_path, [timings[index] for index in indices], progress_cb)
+        for index, speaker in zip(indices, detected):
+            speakers[index] = speaker
+    return speakers
+
+
 def generate_detected_voices(texts, tts, selected_voice, speed, pitch, media_path, timings,
                              progress_cb=None, *, max_workers=8):
     from modules.voice_catalog import speaker_voices
     from modules.voice_batch import generate_voice_batch
-    speakers = detect_speakers(media_path, timings, progress_cb)
+    speakers = _detect_dialogue_speakers(texts, media_path, timings, progress_cb)
     voices = speaker_voices(selected_voice, speakers)
     if len(set(speakers) - {""}) > len(set(voices)) and progress_cb:
         progress_cb("This provider has fewer voices than detected speakers; some speakers share a voice.")
@@ -166,7 +176,7 @@ def generate_detected_voices(texts, tts, selected_voice, speed, pitch, media_pat
 def generate_detected_single(texts, row, tts, selected_voice, speed, pitch, media_path, timings, progress_cb=None):
     from modules.voice_catalog import speaker_voices
     from modules.voice_batch import generate_cached_voice
-    speakers = detect_speakers(media_path, timings, progress_cb)
+    speakers = _detect_dialogue_speakers(texts, media_path, timings, progress_cb)
     voices = speaker_voices(selected_voice, speakers)
     result = generate_cached_voice(texts[row], tts, voices[row], speed, pitch, progress_cb)
     result.speaker_id = speakers[row]

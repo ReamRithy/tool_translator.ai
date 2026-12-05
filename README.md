@@ -596,7 +596,65 @@ inference keeps source text on your computer. API quotas,
 connection speed and source transcript quality affect speed and accuracy; review
 names and numbers in noisy Chinese transcripts. No Gemini key is bundled.
 
+## Original fight sounds and reactions
+
+In Subtitle Studio, **Keep Fight / Reaction Sounds** is enabled under Background
+Audio. With **Keep Background Music Sounds (AI)** on, dialogue windows use the
+AI-separated background while the gaps use the original audio, retaining fights,
+screams, laughter and crying. The background volume controls this sound bed in
+both Preview Dubbed and Export Video. Short fades avoid clicks at transitions.
+
+Tick the checkbox beside a **Source Text** row to keep that row's original audio
+without translating it or generating an AI voice. This also works when background
+separation is disabled. Explicit sound-only annotations such as `[screaming]`,
+`[laughter]` and `[打斗声]` are selected automatically when importing SRT or
+transcribing. Ordinary dialogue and mixed dialogue/sound captions remain eligible
+for translation. Uncheck a row to translate and dub it again.
+
+Gap restoration follows subtitle timestamps; it does not recognize fight scenes
+visually. Correct inaccurate timestamps and mark any reaction transcribed as
+dialogue. Reactions overlapping spoken dialogue can still be reduced by the
+separation model; select the row to retain all its original sound instead.
+
 ## 🗣️ Khmer Voices
+
+Saved custom voice profiles also appear as **👤 Profile name** in the Subtitle
+Studio's **AI Voice** menu and each row's **Voice** editor. Select a profile and
+use Generate Voice to synthesize new text with its reference voice. Manage saved
+profiles in Settings → Clone My Voice / Manage Profiles; return to the studio
+to refresh the menu. Native Microsoft voices retain their own speaker identities.
+Local OpenVoice conversion keeps the reference recording on your computer and
+uses Edge for Khmer pronunciation. Voice similarity varies with the recording.
+
+**Seed-VC Quality (local, slower)** is an optional profile engine. Set it up with
+`.\venv311\Scripts\python.exe scripts\setup_seed_voice.py`, then select it in
+Manage Profiles. Its dependencies live in `vendor/seedvc_runtime`, separately
+from the app's packages. Models are downloaded from their official repositories
+and verified by checksum. Conversion runs offline in a persistent worker; Edge
+still receives the synthesis text for Khmer pronunciation. The reference audio
+is not uploaded. This uses the [Seed-VC project](https://github.com/Plachtaa/seed-vc)
+at a pinned revision; its upstream GPL-3.0 license is retained in the runtime.
+
+For a fully offline voice profile, choose **Local Khmer VITS (offline)** under
+**Khmer reading** in Manage Profiles. The reading engine is saved with the profile
+and included in its audio cache identity. This route synthesizes the text locally
+before voice conversion; it never falls back to Edge if the local model fails.
+The local pronunciation model must already be installed with
+`scripts/setup_khmer_vits.py`. Existing profiles retain their previous Edge
+pronunciation choice until changed. The alternative **Microsoft Edge** choice
+sends the synthesis text to Microsoft's service.
+
+To improve an existing video using a separately saved narration track, run
+`scripts/improve_cloned_video.py --help`. It converts only the narration, sets
+consistent speech loudness in two passes, gently ducks the music during speech,
+and writes a new video. Use an isolated, already timed voice track and an aligned
+music/effects bed. Voice similarity depends on the recording and model; it cannot
+be guaranteed to match a speaker perfectly.
+
+Custom voices limit subtitle fitting to **1.5×** so crowded lines do not destroy
+the reference voice's delivery. If a row cannot fit, shorten its translation or
+adjust its subtitle timing, then generate it again. Voice conversion preserves
+phrase duration and leaves a short vocoder tail before removing only added silence.
 
 Edge-TTS ships two native Khmer neural voices:
 - `km-KH-PisethNeural` (Male)

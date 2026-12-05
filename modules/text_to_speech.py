@@ -31,7 +31,7 @@ from modules.khmer_text_normalizer import normalize_for_kiri, normalize_for_tts
 from modules.speech_pacing import split_sentences, story_cues
 from modules.speech_retry import retry_after_seconds
 from modules.video_processor import _ffmpeg_bin
-from modules.voice_catalog import DEFAULT_VOICE, VOICES, voice_for
+from modules.voice_catalog import DEFAULT_VOICE, VOICES, voice_for, profile_for_label
 
 try:
     import edge_tts  # noqa: F401
@@ -147,7 +147,10 @@ class VoiceCloneEngine:
     def label_from_profile_name(name: str) -> str:
         return f"👤 {name}"
 
-    def availability(self) -> tuple[bool, str]:
+    def availability(self, profile=None) -> tuple[bool, str]:
+        if profile and profile.get("provider") == "seed-vc":
+            from modules.seed_voice import seed_voice_cloner
+            return seed_voice_cloner.availability()
         from modules.voice_cloning import openvoice_cloner
         return openvoice_cloner.availability()
 
@@ -187,6 +190,12 @@ class VoiceCloneEngine:
         from modules.voice_cloning import (
             VoiceCloningError, export_clone, openvoice_cloner, prepare_reference_cached,
         )
+        converter = openvoice_cloner
+        engine_used = "openvoice-clone"
+        if profile.get("provider") == "seed-vc":
+            from modules.seed_voice import seed_voice_cloner
+            converter = seed_voice_cloner
+            engine_used = "seed-vc-clone"
 
         if not text or not text.strip():
             raise TextToSpeechError("Please enter Khmer text to generate speech.")
@@ -194,7 +203,10 @@ class VoiceCloneEngine:
             raise TextToSpeechError("Voice speed must be between 0.5x and 2.0x.")
         if not math.isfinite(pitch_semitones) or not -12 <= pitch_semitones <= 12:
             raise TextToSpeechError("Voice pitch must be between -12 and +12 semitones.")
-        if not _HAS_EDGE_TTS:
+        base_engine = profile.get("base_engine", "edge-tts")
+        if base_engine not in ("edge-tts", "khmer-vits"):
+            raise TextToSpeechError("Choose Local Khmer VITS or Microsoft Edge as the profile pronunciation engine.")
+        if base_engine == "edge-tts" and not _HAS_EDGE_TTS:
             raise TextToSpeechError("Khmer voice cloning requires edge-tts. Install it and restart the app.")
 
         out_path = out_path or os.path.join(AUDIO_DIR, f"clone_{uuid.uuid4().hex[:10]}.wav")
@@ -207,7 +219,7 @@ class VoiceCloneEngine:
         notify = progress_cb or (lambda _msg: None)
         os.makedirs(AUDIO_DIR, exist_ok=True)
         try:
-            openvoice_cloner.require_available()
+            converter.require_available()
             with TemporaryDirectory(prefix="voice_clone_", dir=AUDIO_DIR) as temp:
                 notify("Checking reference audio (8-second samples are supported)…")
                 sample = prepare_reference_cached(sample_path, os.path.join(temp, "reference.wav"))
@@ -215,12 +227,30 @@ class VoiceCloneEngine:
                     notify(warning)
 
                 base_voice = _MALE_BASE if profile.get("gender") == "male" else _FEMALE_BASE
-                source = os.path.join(temp, "source.mp3" if pacing_mode == "normal" else "source.wav")
+                source = os.path.join(temp, "source.mp3" if pacing_mode == "normal" and base_engine == "edge-tts" else "source.wav")
                 notify("Generating Khmer pronunciation before voice conversion…")
-                tts = TextToSpeech(engine="edge-tts")
+                tts = TextToSpeech(engine=base_engine)
                 normalized = normalize_for_tts(text) or text
 
                 def _gen_source(voice: str) -> None:
+                    if base_engine == "khmer-vits":
+                        from modules.khmer_vits import KhmerVitsError, CHECKPOINT, synthesize_to_file
+                        if not CHECKPOINT.is_file():
+                            raise TextToSpeechError("Local Khmer pronunciation model is missing. Run scripts/setup_khmer_vits.py first.")
+                        speaker = "Arun" if voice == _MALE_BASE else "Bosba"
+                        try:
+                            if pacing_mode == "normal":
+                                synthesize_to_file(normalized, speaker, source, progress_cb=progress_cb)
+                            else:
+                                label = next(label for label, name in KIRI_VOICES.items() if name == speaker)
+                                tts.generate_with_pacing(
+                                    text, label, out_path=source, pacing_mode=pacing_mode,
+                                    hook_sentences=hook_sentences, hook_speed_boost=hook_speed_boost,
+                                    dramatic_pause_ms=dramatic_pause_ms, progress_cb=progress_cb,
+                                )
+                        except KhmerVitsError as exc:
+                            raise TextToSpeechError(str(exc)) from exc
+                        return
                     if pacing_mode == "normal":
                         tts._generate_edge_tts(normalized, voice, 0, source, progress_cb)
                     else:
@@ -239,7 +269,7 @@ class VoiceCloneEngine:
                     _gen_source(alternate)
 
                 converted = os.path.join(temp, "converted.wav")
-                openvoice_cloner.convert(source, sample.file_path, converted, progress_cb)
+                converter.convert(source, sample.file_path, converted, progress_cb)
                 with wave.open(converted, "rb") as wf:
                     duration = wf.getnframes() / wf.getframerate() / speed
                 export_clone(converted, out_path, speed, pitch_semitones)
@@ -247,7 +277,7 @@ class VoiceCloneEngine:
             notify("Reference voice conversion ready.")
             return TTSResult(
                 file_path=out_path, voice=profile["name"], speed=speed,
-                pitch=pitch_semitones, duration_sec=duration, engine_used="openvoice-clone",
+                pitch=pitch_semitones, duration_sec=duration, engine_used=engine_used,
             )
         except VoiceCloningError as exc:
             raise TextToSpeechError(str(exc)) from exc
@@ -277,6 +307,9 @@ class TextToSpeech:
         self._kiri_rejected_key = None
 
     def effective_engine(self, voice_label: str) -> str:
+        profile = profile_for_label(voice_label)
+        if profile is not None:
+            return voice_for(voice_label).engine
         if self.engine == "kiri-clone":
             return "kiri-clone"
         selected = VOICES.get(voice_label)
@@ -356,6 +389,15 @@ class TextToSpeech:
         text = (text or "").strip()
         if not text:
             raise TextToSpeechError("Please enter Khmer text to generate speech.")
+        try:
+            profile = profile_for_label(voice_label)
+        except ValueError as exc:
+            raise TextToSpeechError(str(exc)) from exc
+        if profile is not None:
+            result = voice_clone_engine.generate(text, profile, speed, pitch_semitones,
+                                                out_path=out_path, progress_cb=progress_cb)
+            result.voice = voice_label
+            return result
         if self.engine != "kiri-clone" and not _HAS_EDGE_TTS and self.engine in {"auto", "online", "edge-tts"}:
             raise TextToSpeechError("No TTS engine available. Ensure edge-tts is installed.")
 
@@ -412,6 +454,8 @@ class TextToSpeech:
                         os.replace(tmp_delivery, out_path)
                 except _KiriPlanError:
                     self._kiri_rejected_key = self.api_key
+                    if engine == "kiri-clone":
+                        raise TextToSpeechError("Kiri clone API access is unavailable. Check your plan; no substitute voice was returned.")
                     if not _HAS_EDGE_TTS:
                         raise TextToSpeechError("Kiri plan lacks API access and edge-tts is not installed.")
                     self._generate_edge_tts(
@@ -486,6 +530,19 @@ class TextToSpeech:
             raise TextToSpeechError("Voice speed must be between 0.5x and 2.0x.")
         if not math.isfinite(pitch_semitones) or not -12 <= pitch_semitones <= 12:
             raise TextToSpeechError("Voice pitch must be between -12 and +12 semitones.")
+
+        try:
+            profile = profile_for_label(voice_label)
+        except ValueError as exc:
+            raise TextToSpeechError(str(exc)) from exc
+        if profile is not None:
+            result = voice_clone_engine.generate(
+                raw_text, profile, speed, pitch_semitones, out_path=out_path, progress_cb=progress_cb,
+                pacing_mode=pacing_mode, hook_sentences=hook_sentences,
+                hook_speed_boost=hook_speed_boost, dramatic_pause_ms=dramatic_pause_ms,
+            )
+            result.voice = voice_label
+            return result
 
         apply_story = pacing_mode == "story"
         apply_hook = "hook" in pacing_mode

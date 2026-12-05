@@ -119,6 +119,7 @@ class DatabaseManager:
             for column, definition in (
                 ("provider", "TEXT NOT NULL DEFAULT 'openvoice'"),
                 ("kiri_voice_id", "TEXT NOT NULL DEFAULT ''"),
+                ("base_engine", "TEXT NOT NULL DEFAULT 'edge-tts'"),
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE voice_profiles ADD COLUMN {column} {definition}")
@@ -289,13 +290,13 @@ class DatabaseManager:
                             pitch_offset: float = 0.0,
                             speed_offset: float = 0.0,
                             notes: str = "", provider: str = "openvoice",
-                            kiri_voice_id: str = "") -> int:
+                            kiri_voice_id: str = "", base_engine: str = "edge-tts") -> int:
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock, self.conn:
             cur = self.conn.execute(
                 """INSERT INTO voice_profiles
-                   (name, sample_path, gender, pitch_offset, speed_offset, notes, created_at, provider, kiri_voice_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   (name, sample_path, gender, pitch_offset, speed_offset, notes, created_at, provider, kiri_voice_id, base_engine)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(name) DO UPDATE SET
                      sample_path=excluded.sample_path,
                      gender=excluded.gender,
@@ -304,8 +305,9 @@ class DatabaseManager:
                      notes=excluded.notes,
                      created_at=excluded.created_at,
                      provider=excluded.provider,
-                     kiri_voice_id=excluded.kiri_voice_id""",
-                (name, sample_path, gender, pitch_offset, speed_offset, notes, now, provider, kiri_voice_id),
+                     kiri_voice_id=excluded.kiri_voice_id,
+                     base_engine=excluded.base_engine""",
+                (name, sample_path, gender, pitch_offset, speed_offset, notes, now, provider, kiri_voice_id, base_engine),
             )
             return cur.lastrowid
 

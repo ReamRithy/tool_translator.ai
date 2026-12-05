@@ -206,6 +206,7 @@ class VoicePerformanceSettingsTests(unittest.TestCase):
         with patch("ui.settings_page.db", database), \
                 patch("ui.voice_page.db", database), \
                 patch("ui.subtitle_page.db", database), \
+                patch("modules.database_manager.db", database), \
                 patch("ui.subtitle_page.Translator"), patch("ui.subtitle_page.SpeechToText"):
             pages = [SettingsPage(), VoicePage(), SubtitlePage()]
             try:

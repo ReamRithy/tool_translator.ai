@@ -13,10 +13,10 @@ class SubtitleCellDelegate(QStyledItemDelegate):
 
     def createEditor(self, parent, option, index):
         if index.column() == 4:
-            from modules.voice_catalog import VOICES
+            from modules.voice_catalog import available_voices
             editor = QComboBox(parent)
             editor.addItem("Default AI Voice", "")
-            for label in VOICES:
+            for label in available_voices():
                 editor.addItem(label, label)
             editor.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             return editor
@@ -70,6 +70,9 @@ class SubtitleCellDelegate(QStyledItemDelegate):
         background.text = ""
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, background, painter, opt.widget)
         rect = opt.rect.adjusted(self.PADDING_X, self.PADDING_Y, -self.PADDING_X, -self.PADDING_Y)
+        if opt.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator:
+            check = style.subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, opt.widget)
+            rect.setLeft(max(rect.left(), check.right() + self.PADDING_X))
         if not rect.isEmpty():
             layout, height = self._layout(opt, rect.width())
             role = (QPalette.ColorRole.HighlightedText
@@ -85,7 +88,8 @@ class SubtitleCellDelegate(QStyledItemDelegate):
         self.initStyleOption(opt, index)
         table = self.parent()
         width = table.columnWidth(index.column())
-        _, height = self._layout(opt, width - self.PADDING_X * 2 - 1)
+        check_width = 24 if opt.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator else 0
+        _, height = self._layout(opt, width - self.PADDING_X * 2 - 1 - check_width)
         return QSize(width, max(44, math.ceil(height) + self.PADDING_Y * 2 + 1))
 
     def updateEditorGeometry(self, editor, option, index):

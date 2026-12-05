@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import List
 
 from modules.speech_to_text import Segment
+from modules.original_audio import is_sound_cue
 
 
 SUBTITLE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "subtitles")
@@ -30,6 +31,7 @@ class SubtitleLine:
     speed: float = 1.0
     status: str = "Pending"
     speaker_id: str = ""
+    keep_original_audio: bool = False
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -55,7 +57,8 @@ class SubtitleGenerator:
     # ------------------------------------------------------------------ #
     def from_segments(self, segments: List[Segment]) -> List[SubtitleLine]:
         return [
-            SubtitleLine(index=i + 1, start=s.start, end=s.end, source_text=s.text)
+            SubtitleLine(index=i + 1, start=s.start, end=s.end, source_text=s.text,
+                         keep_original_audio=is_sound_cue(s.text))
             for i, s in enumerate(segments)
         ]
 
@@ -71,7 +74,7 @@ class SubtitleGenerator:
         ordered = sorted(lines, key=lambda line: line.start) if limit_to_next_start else lines
         with open(file_path, "w", encoding="utf-8") as f:
             for index, line in enumerate(ordered):
-                text = line.khmer_text if (use_khmer and line.khmer_text) else line.source_text
+                text = line.khmer_text if (use_khmer and line.khmer_text and not line.keep_original_audio) else line.source_text
                 f.write(f"{line.index}\n")
                 end = min(line.end, ordered[index + 1].start) if limit_to_next_start and index + 1 < len(ordered) else line.end
                 f.write(f"{_format_timestamp(line.start)} --> {_format_timestamp(end)}\n")
@@ -82,7 +85,7 @@ class SubtitleGenerator:
     def export_txt(self, lines: List[SubtitleLine], file_path: str, use_khmer: bool = True) -> str:
         with open(file_path, "w", encoding="utf-8") as f:
             for line in lines:
-                text = line.khmer_text if (use_khmer and line.khmer_text) else line.source_text
+                text = line.khmer_text if (use_khmer and line.khmer_text and not line.keep_original_audio) else line.source_text
                 f.write(text.strip() + "\n")
         return file_path
 
@@ -112,5 +115,6 @@ class SubtitleGenerator:
             text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
             text = re.sub(r"</?(?:font|b|i|u|s)\b[^>]*>", "", text, flags=re.IGNORECASE)
             text = html.unescape(text)
-            lines.append(SubtitleLine(index=idx, start=start, end=end, source_text=text))
+            lines.append(SubtitleLine(index=idx, start=start, end=end, source_text=text,
+                                      keep_original_audio=is_sound_cue(text)))
         return lines

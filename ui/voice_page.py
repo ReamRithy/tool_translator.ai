@@ -361,9 +361,10 @@ class VoicePage(QWidget):
             os.path.exists(profile.get("sample_path", ""))
         )
         if sample_ok:
-            ready, message = voice_clone_engine.availability()
+            ready, message = voice_clone_engine.availability(profile)
             self.my_voice_status.setText(
-                "🟢 OpenVoice V2 installed" if ready else "🟡 Voice model setup required"
+                ("🟢 Seed-VC Quality installed" if profile.get("provider") == "seed-vc"
+                 else "🟢 OpenVoice V2 installed") if ready else "🟡 Voice model setup required"
             )
             self.my_voice_status.setToolTip(message)
             self.my_voice_status.setStyleSheet("color:#7ee787;" if ready else "color:#f0ad4e;")
@@ -378,7 +379,7 @@ class VoicePage(QWidget):
             if self.isVisible():
                 profile_name = self.my_voice_combo.currentData()
                 profile = db.get_voice_profile(profile_name) if profile_name else None
-                if profile and profile.get("provider", "openvoice") != "kiri":
+                if profile and profile.get("provider", "openvoice") == "openvoice":
                     from modules.voice_cloning import openvoice_cloner
                     openvoice_cloner.preload_async()
         else:
@@ -529,6 +530,7 @@ class VoicePage(QWidget):
             "edge-tts":         "Microsoft Edge",
             "kiri-clone":       f"Kiri Cloned Voice ({result.voice})",
             "openvoice-clone":  f"OpenVoice V2 Reference Voice  ({result.voice})",
+            "seed-vc-clone":    f"Seed-VC Quality Reference Voice ({result.voice})",
             "paced":            f"Smart Pacing ({self._pacing_mode_key()})",
             "story":            "Story (អានតាមសាច់រឿង)",
             "kiri-tts":         "Kiri TTS (Khmer AI)",

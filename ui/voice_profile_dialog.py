@@ -145,7 +145,7 @@ class VoiceProfileDialog(QDialog):
         header.setProperty("class", "cardTitle")
         lay.addWidget(header)
 
-        guide = QLabel(
+        guide = self.provider_guide = QLabel(
             "Kiri TTS clones your voice online using the API key in Settings.\n"
             "Upload or record 6–30 seconds (8 seconds recommended). Longer uploads are trimmed.\n"
             "Use one clear speaker, without music.\n"
@@ -153,15 +153,25 @@ class VoiceProfileDialog(QDialog):
             "Your plan must include API access; cloned speech uses Kiri credits."
         )
         guide.setWordWrap(True)
+        self._kiri_guide = guide.text()
         lay.addWidget(guide)
         provider_row = QHBoxLayout()
         provider_row.addWidget(QLabel("Clone engine:"))
         self.provider_combo = QComboBox()
         self.provider_combo.addItem("Kiri TTS API", "kiri")
         self.provider_combo.addItem("OpenVoice V2 (local)", "openvoice")
+        self.provider_combo.addItem("Seed-VC Quality (local, slower)", "seed-vc")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         provider_row.addWidget(self.provider_combo)
         lay.addLayout(provider_row)
+        base_row = QHBoxLayout()
+        base_row.addWidget(QLabel("Khmer reading:"))
+        self.base_engine_combo = QComboBox()
+        self.base_engine_combo.addItem("Local Khmer VITS (offline)", "khmer-vits")
+        self.base_engine_combo.addItem("Microsoft Edge (sends text online)", "edge-tts")
+        self.base_engine_combo.currentIndexChanged.connect(self._on_provider_changed)
+        base_row.addWidget(self.base_engine_combo)
+        lay.addLayout(base_row)
         self.btn_setup = QPushButton("Set Up Voice Cloning")
         self.btn_setup.setProperty("class", "secondaryBtn")
         self.btn_setup.clicked.connect(self._on_setup_cloning)
@@ -343,15 +353,31 @@ class VoiceProfileDialog(QDialog):
         self.btn_record.setEnabled(not busy and _HAS_SOUNDDEVICE)
         self.btn_save_profile.setEnabled(not busy)
         self.btn_setup.setEnabled(not busy)
-        for widget in (self.provider_combo, self.name_input, self.gender_combo,
+        for widget in (self.provider_combo, self.base_engine_combo, self.name_input, self.gender_combo,
                        self.notes_input, self.profile_list):
             widget.setEnabled(not busy)
         self.gender_combo.setEnabled(not busy and self.provider_combo.currentData() != "kiri")
+        self.base_engine_combo.setEnabled(not busy and self.provider_combo.currentData() != "kiri")
 
     def _on_provider_changed(self):
         is_kiri = self.provider_combo.currentData() == "kiri"
+        if is_kiri:
+            self.provider_guide.setText(self._kiri_guide)
+        else:
+            engine = "Seed-VC Quality" if self.provider_combo.currentData() == "seed-vc" else "OpenVoice V2"
+            privacy = ("Text and recording stay on your computer. Khmer reading is generated locally."
+                       if self.base_engine_combo.currentData() == "khmer-vits" else
+                       "The recording stays on your computer. Edge receives the text for Khmer pronunciation.")
+            self.provider_guide.setText(
+                f"{engine} converts speech locally using your reference recording.\n"
+                "Use one clear speaker without music; 8–30 seconds is recommended.\n"
+                + privacy + "\nFirst setup downloads the model; quality conversion can be slow on CPU."
+            )
         self.btn_setup.setVisible(not is_kiri)
+        if not is_kiri:
+            self.btn_setup.setToolTip(voice_clone_engine.availability({"provider": self.provider_combo.currentData()})[1])
         self.gender_combo.setEnabled(not is_kiri)
+        self.base_engine_combo.setEnabled(not is_kiri)
         self.btn_save_profile.setText("Clone with Kiri & Save Profile" if is_kiri else "Save Local Profile")
 
     def _on_setup_cloning(self):
@@ -359,7 +385,7 @@ class VoiceProfileDialog(QDialog):
             return
         self._set_busy(True)
         self._set_status("Setting up voice cloning. The first setup downloads the voice model…")
-        self._task_worker = Worker(self._run_setup)
+        self._task_worker = Worker(self._run_setup, self.provider_combo.currentData())
         self._task_worker.progress.connect(lambda message: self._set_status(message[-200:]))
         self._task_worker.finished_ok.connect(lambda _: self._set_status("Voice cloning installed. You can now generate with your profile."))
         self._task_worker.failed.connect(lambda error: self._set_status(error.splitlines()[-1], error=True))
@@ -367,9 +393,10 @@ class VoiceProfileDialog(QDialog):
         self._task_worker.start()
 
     @staticmethod
-    def _run_setup(progress_cb=None):
+    def _run_setup(provider="openvoice", progress_cb=None):
+        script = "setup_seed_voice.py" if provider == "seed-vc" else "setup_voice_cloning.py"
         process = subprocess.Popen(
-            [sys.executable, "-u", str(PROJECT_ROOT / "scripts" / "setup_voice_cloning.py")],
+            [sys.executable, "-u", str(PROJECT_ROOT / "scripts" / script)],
             cwd=str(PROJECT_ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -490,6 +517,7 @@ class VoiceProfileDialog(QDialog):
             notes       = self.notes_input.toPlainText().strip(),
             provider    = provider,
             kiri_voice_id = reuse_id,
+            base_engine = self.base_engine_combo.currentData(),
         )
         if provider == "kiri" and not reuse_id:
             from modules.text_to_speech import KIRI_API_KEY
@@ -544,6 +572,7 @@ class VoiceProfileDialog(QDialog):
             return
         self._loaded_profile = profile
         self.provider_combo.setCurrentIndex(max(0, self.provider_combo.findData(profile.get("provider", "openvoice"))))
+        self.base_engine_combo.setCurrentIndex(max(0, self.base_engine_combo.findData(profile.get("base_engine", "edge-tts"))))
         self.name_input.setText(profile["name"])
         idx = self.gender_combo.findText(profile.get("gender", "neutral"))
         if idx >= 0:
@@ -591,7 +620,7 @@ class VoiceProfileDialog(QDialog):
         self.profile_list.clear()
         profiles = db.get_voice_profiles()
         for p in profiles:
-            provider = "Kiri API" if p.get("provider") == "kiri" else "OpenVoice"
+            provider = {"kiri": "Kiri API", "seed-vc": "Seed-VC Quality"}.get(p.get("provider"), "OpenVoice")
             label = f"👤 {p['name']}  [{provider}]"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, p["name"])

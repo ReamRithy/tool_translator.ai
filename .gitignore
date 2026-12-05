@@ -30,3 +30,5 @@ videos/*
 
 # External vendored repos with nested git metadata
 vendor/Khmer_VITs_TTS/
+vendor/Seed-VC/
+vendor/seedvc_runtime/

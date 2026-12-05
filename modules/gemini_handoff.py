@@ -30,6 +30,7 @@ class HandoffRow:
     end: float
     source: str
     previous_translation: str
+    keep_original_audio: bool = False
 
     @property
     def start_ms(self):
@@ -55,13 +56,15 @@ class GeminiHandoff:
                     and 0 <= line.start <= line.end):
                 raise GeminiHandoffError(f"Row {row} has an invalid timeline.")
             rows.append(HandoffRow(row, line.index, line.start, line.end,
-                                   line.source_text, line.khmer_text))
+                                   line.source_text, line.khmer_text,
+                                   getattr(line, "keep_original_audio", False)))
         return cls(uuid.uuid4().hex, tuple(rows))
 
     def matches(self, lines):
         return len(lines) == len(self.rows) and all(
-            (line.index, line.start, line.end, line.source_text, line.khmer_text)
-            == (row.index, row.start, row.end, row.source, row.previous_translation)
+            (line.index, line.start, line.end, line.source_text, line.khmer_text,
+             getattr(line, "keep_original_audio", False))
+            == (row.index, row.start, row.end, row.source, row.previous_translation, row.keep_original_audio)
             for row, line in zip(self.rows, lines)
         )
 
@@ -69,7 +72,8 @@ class GeminiHandoff:
         source = {
             "request_id": self.request_id,
             "rows": [{"id": row.id, "start_ms": row.start_ms, "end_ms": row.end_ms,
-                      "source_text": row.source} for row in self.rows],
+                      "source_text": "" if row.keep_original_audio else row.source,
+                      "keep_original_audio": row.keep_original_audio} for row in self.rows],
         }
         return (
             "Translate ALL the following subtitle rows from their original language (mainly Chinese) "
@@ -80,6 +84,7 @@ class GeminiHandoff:
             "Use surrounding rows for context. Preserve meaning, tone, names, numbers and negation. "
             "Never merge, split, omit or move dialogue between rows. Do not leave Chinese untranslated. "
             "For an empty source return an empty khmer_text.\n\n"
+            "Rows marked keep_original_audio are source sounds: return empty khmer_text; never translate them.\n\n"
             "Return ONLY one complete JSON object in ONE json code block so I can click Copy. "
             "Use this exact schema: "
             '{"request_id":"<unchanged request_id>","translations":'
@@ -124,6 +129,11 @@ class GeminiHandoff:
                     or entry["start_ms"] != row.start_ms or entry["end_ms"] != row.end_ms):
                 raise GeminiHandoffError(f"Gemini changed the timeline for row {row_id}. Copy a corrected result.")
             value = entry.get("khmer_text")
+            if row.keep_original_audio:
+                if value != "":
+                    raise GeminiHandoffError(f"Row {row_id} must keep its original audio with empty khmer_text.")
+                by_id[row_id] = ""
+                continue
             if not isinstance(value, str) or (not row.source.strip() and value.strip()):
                 raise GeminiHandoffError(f"Row {row_id} has an invalid translation.")
             if row.source.strip() and not Translator.is_valid_khmer_translation(row.source, value):

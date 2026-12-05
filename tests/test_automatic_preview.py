@@ -78,7 +78,8 @@ class AutomaticPreviewTests(unittest.TestCase):
         return str(path)
 
     def build_video(self, source, audio, output, burn_subtitles=False, progress_cb=None, srt_path=None,
-                    normalize_audio=True, preserve_background=False, background_volume=.5, video_masks=None):
+                    normalize_audio=True, preserve_background=False, background_volume=.5, video_masks=None,
+                    dialogue_intervals=None, original_audio_ranges=None):
         self.events.append("video")
         self.assertEqual(source, self.page.video_path)
         self.assertTrue(Path(audio).is_file())
@@ -198,7 +199,8 @@ class AutomaticPreviewTests(unittest.TestCase):
         self.assertIsNone(self.page._ready_preview_signature)
         self.assertNotEqual(previous, self.page._current_dub_signature())
         self.assertEqual(self.page._background_mix_kwargs(),
-                         {"preserve_background": True, "background_volume": .35})
+                         {"preserve_background": True, "background_volume": .35,
+                          "dialogue_intervals": [(0, 1), (1, 2)]})
 
     def test_preview_passes_background_settings_to_muxer_and_locks_controls(self):
         self.page.chk_preserve_background.setChecked(True)
