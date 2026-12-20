@@ -120,6 +120,9 @@ class DatabaseManager:
                 ("provider", "TEXT NOT NULL DEFAULT 'openvoice'"),
                 ("kiri_voice_id", "TEXT NOT NULL DEFAULT ''"),
                 ("base_engine", "TEXT NOT NULL DEFAULT 'edge-tts'"),
+                ("reference_text", "TEXT NOT NULL DEFAULT ''"),
+                ("seed_checkpoint", "TEXT NOT NULL DEFAULT ''"),
+                ("voxpocket_checkpoint", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE voice_profiles ADD COLUMN {column} {definition}")
@@ -290,13 +293,19 @@ class DatabaseManager:
                             pitch_offset: float = 0.0,
                             speed_offset: float = 0.0,
                             notes: str = "", provider: str = "openvoice",
-                            kiri_voice_id: str = "", base_engine: str = "edge-tts") -> int:
+                            kiri_voice_id: str = "", base_engine: str = "edge-tts",
+                            reference_text: str = "", seed_checkpoint: str = "",
+                            voxpocket_checkpoint: str = "") -> int:
+        if provider != "seed-vc":
+            seed_checkpoint = ""
+        if provider != "voxpocket":
+            voxpocket_checkpoint = ""
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock, self.conn:
             cur = self.conn.execute(
                 """INSERT INTO voice_profiles
-                   (name, sample_path, gender, pitch_offset, speed_offset, notes, created_at, provider, kiri_voice_id, base_engine)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   (name, sample_path, gender, pitch_offset, speed_offset, notes, created_at, provider, kiri_voice_id, base_engine, reference_text, seed_checkpoint, voxpocket_checkpoint)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(name) DO UPDATE SET
                      sample_path=excluded.sample_path,
                      gender=excluded.gender,
@@ -306,8 +315,11 @@ class DatabaseManager:
                      created_at=excluded.created_at,
                      provider=excluded.provider,
                      kiri_voice_id=excluded.kiri_voice_id,
-                     base_engine=excluded.base_engine""",
-                (name, sample_path, gender, pitch_offset, speed_offset, notes, now, provider, kiri_voice_id, base_engine),
+                     base_engine=excluded.base_engine,
+                     reference_text=excluded.reference_text,
+                     seed_checkpoint=excluded.seed_checkpoint,
+                     voxpocket_checkpoint=excluded.voxpocket_checkpoint""",
+                (name, sample_path, gender, pitch_offset, speed_offset, notes, now, provider, kiri_voice_id, base_engine, reference_text, seed_checkpoint, voxpocket_checkpoint),
             )
             return cur.lastrowid
 

@@ -26,6 +26,14 @@ class VideoPreview(QWidget):
     def videoSink(self):
         return self._sink
 
+    def set_fill(self, enabled):
+        self._paint_options.aspectRatioMode = (
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding if enabled
+            else Qt.AspectRatioMode.KeepAspectRatio
+        )
+        self.frameGeometryChanged.emit()
+        self.update()
+
     def sizeHint(self):
         return QSize(480, 270)
 
@@ -50,7 +58,7 @@ class VideoPreview(QWidget):
         if size.isEmpty():
             return QRectF(self.rect())
         scaled = QSizeF(size)
-        scaled.scale(QSizeF(self.size()), Qt.AspectRatioMode.KeepAspectRatio)
+        scaled.scale(QSizeF(self.size()), self._paint_options.aspectRatioMode)
         return QRectF((self.width() - scaled.width()) / 2,
                       (self.height() - scaled.height()) / 2,
                       scaled.width(), scaled.height())

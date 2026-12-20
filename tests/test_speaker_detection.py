@@ -66,6 +66,19 @@ class SpeakerCheckboxTests(unittest.TestCase):
             self.assertEqual(fn.keywords["burn_subtitles"], burn)
             self.assertTrue(Path(fn.keywords["srt_path"]).is_file())
 
+    def test_clicking_switch_triggers_detection_and_updates_table_assignments(self):
+        self.page.chk_auto_detect_speaker.setChecked(True)
+        with patch.object(self.page, "_run_task") as task:
+            self.page._on_auto_detect_speaker_clicked(True)
+        self.assertEqual(task.call_args.args[0].__name__, "detect_speaker_assignments")
+        voices = list(VOICES)
+        self.page._on_detect_speakers_done((["Speaker 1", "Speaker 2"], [voices[0], voices[1]]))
+        self.assertEqual(self.page.subtitle_lines[0].speaker_id, "Speaker 1")
+        self.assertEqual(self.page.subtitle_lines[1].speaker_id, "Speaker 2")
+        self.assertEqual(self.page.subtitle_lines[0].voice, voices[0])
+        self.assertEqual(self.page.subtitle_lines[1].voice, voices[1])
+        self.assertEqual(self.page.subtitle_lines[0].status, "Speaker 1 — ready")
+
 
 if __name__ == "__main__":
     unittest.main()

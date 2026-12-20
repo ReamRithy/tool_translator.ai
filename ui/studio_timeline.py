@@ -22,6 +22,25 @@ from ui.media_job import MediaJob
 
 
 _PATHS = {
+    "chevron": '<path d="m6 9 6 6 6-6"/>',
+    "console": '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 8 4 4-4 4M13 16h5"/>',
+    "folder": '<path d="M3 6h7l2 3h9v11H3z"/>',
+    "settings": '<path d="m9 3-1 3-3 1-2 4 2 2v4l4 2 3-1 3 1 4-2v-4l2-2-2-4-3-1-1-3z"/><circle cx="12" cy="12" r="3"/>',
+    "mask": '<rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="2 3"/>',
+    "minimize": '<path d="M4 12h16"/>',
+    "maximize": '<rect x="5" y="5" width="14" height="14" rx="2"/>',
+    "close": '<path d="m5 5 14 14M19 5 5 19"/>',
+    "expand": '<path d="M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6"/>',
+    "back": '<path d="m15 5-8 7 8 7M4 5v14"/>',
+    "next": '<path d="m9 5 8 7-8 7M20 5v14"/>',
+    "pause": '<path d="M8 4v16M16 4v16"/>',
+    "stop": '<rect x="5" y="5" width="14" height="14"/>',
+    "export": '<path d="M12 16V2m-5 5 5-5 5 5M4 13v8h16v-8"/>',
+    "translate": '<path d="M3 5h12M9 2v3M5 5c1 6 4 8 9 11M13 5c-1 6-4 9-10 12M14 21l4-10 4 10M16 17h4"/>',
+    "text": '<path d="M4 5h16M12 5v16M8 21h8"/>',
+    "pen": '<path d="m4 16 12-12 4 4L8 20H4zM14 6l4 4"/>',
+    "hand": '<path d="M8 13V6a2 2 0 0 1 3 0v6-8a2 2 0 0 1 3 0v8-6a2 2 0 0 1 3 0v7-4a2 2 0 0 1 3 0v7c0 8-10 8-13 3l-4-6a2 2 0 0 1 3-2z"/>',
+    "camera": '<path d="m7 6 2-3h6l2 3h4v15H3V6z"/><circle cx="12" cy="13" r="4"/>',
     "add": '<path d="M12 4v16M4 12h16"/>',
     "pointer": '<path d="m6 3 13 9-7 1-3 7zM12 13l4 7"/>',
     "undo": '<path d="m8 4-5 5 5 4M3 9h11a6 6 0 0 1 0 12H9"/>',
@@ -40,7 +59,7 @@ _PATHS = {
     "hd": '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 8v8M11 8v8M6 12h5M15 8v8h2c4 0 4-8 0-8z"/>',
     "link": '<path d="m10 7 3-3a5 5 0 0 1 7 7l-4 4M14 17l-3 3a5 5 0 0 1-7-7l4-4M8 16l8-8"/>',
     "mic": '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v2a7 7 0 0 0 14 0v-2M12 20v3"/>',
-    "video": '<rect x="2" y="7" width="9" height="10" rx="2"/><path d="m14 10 7-3v10l-7-3z"/>',
+    "video": '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/>',
     "wave": '<path d="M3 9v6M6 5v14M9 8v8M12 3v18M15 6v12M18 8v8M21 4v16"/>',
     "speaker": '<path d="M3 9h4l6-5v16l-6-5H3zM17 8a6 6 0 0 1 0 8M20 5a10 10 0 0 1 0 14"/>',
     "image": '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m3 17 6-6 4 4 4-3 5 5"/><circle cx="16" cy="9" r="2"/>',
@@ -53,6 +72,8 @@ _PATHS = {
     "upload": '<path d="M12 16V3m-4 4 4-4 4 4M4 15v6h16v-6"/>',
     "import": '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3z"/>',
     "play": '<path d="m6 3 15 9-15 9z"/>',
+    "tag": '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/>',
+    "motion": '<path d="M3 7h10M8 7v11M14 13h7m-3-3 3 3-3 3"/>',
 }
 
 
@@ -73,7 +94,7 @@ class StudioTimeline(QFrame):
         super().__init__(page)
         self.page, self.player = page, page.player
         self.setObjectName("studioTimeline")
-        self.setFixedHeight(241)
+        self.setFixedHeight(240)
         self.dark = True
         self.subtitles = []
         self.sound_clips = []
@@ -95,19 +116,25 @@ class StudioTimeline(QFrame):
         layout.setSpacing(0)
         tools = self.toolbar = QWidget()
         tools.setObjectName("timelineToolbar")
-        tools.setFixedHeight(42)
+        tools.setFixedHeight(32)
         row = QHBoxLayout(tools)
-        row.setContentsMargins(4, 0, 4, 0)
+        row.setContentsMargins(6, 0, 6, 0)
         row.setSpacing(3)
 
-        def button(icon, tip, callback=None, checked=None, accent=False):
+        def button(icon, tip, callback=None, checked=None, accent=False, text=""):
             control = QToolButton()
             control.setObjectName("timelineTool")
             control.setProperty("timelineIcon", icon)
             control.setProperty("timelineAccent", accent)
-            control.setFixedSize(32, 30)
-            control.setIcon(timeline_icon(icon, "#35c6cc" if accent else "#bac5d3"))
-            control.setIconSize(QSize(17, 17))
+            control.setIcon(timeline_icon(icon, "#ffffff" if accent else "#d6d6e2"))
+            control.setIconSize(QSize(15, 15))
+            if text:
+                control.setText(text)
+                control.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+                control.setFixedHeight(26)
+                control.setProperty("timelinePill", True)
+            else:
+                control.setFixedSize(28, 26)
             control.setToolTip(tip)
             control.setAccessibleName(tip)
             control.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -127,43 +154,66 @@ class StudioTimeline(QFrame):
             rule.setFixedSize(1, 18)
             row.addWidget(rule)
 
-        self.add_sound_button = button("add", "Add sound effect / import media", self.add_menu)
-        separator()
-        button("pointer", "Seek in timeline", checked=True)
-        separator()
-        self.undo_button = button("undo", "Undo timeline edit (Ctrl+Z)", self.undo)
-        self.redo_button = button("redo", "Redo timeline edit (Ctrl+Y)", self.redo)
-        button("scissors", "Split selected sound at playhead (S)", self.split_selected)
-        button("eraser", "Duplicate selected clip (Ctrl+D)", self.duplicate_selected)
-        button("trash", "Delete selected clip (Delete)", self.delete_selected)
-        button("crop", "Edit masks", page.on_edit_video_masks)
-        button("image", "Clip properties / volume and fades", self.edit_properties)
-        separator()
-        button("captions", "Seek to selected subtitle", self._seek_selected)
-        button("music", "Add sound effect", self.add_sound_dialog)
-        button("wand", "Translate subtitles", page.on_translate_all)
-        button("hd", "Preview video size", page.on_preview_video_format)
-        row.addStretch()
-        self.record_button = button("mic", "Record microphone to sound track", self.toggle_recording, checked=False, accent=True)
-        self.record_button.setProperty("recordingControl", True)
-        separator()
-        self.show_video = button("video", "Show video thumbnails", checked=True)
-        self.show_wave = button("wave", "Show audio waveform", checked=True)
-        self.mute = button("headphones", "Mute preview audio", checked=False, accent=True)
-        self.mute.toggled.connect(page.audio_output.setMuted)
-        page.audio_output.mutedChanged.connect(self.mute.setChecked)
-        self.snapping = button("link", "Snap clips to playhead and clip edges (hold Alt to bypass)", checked=True, accent=True)
-        separator()
-        button("image", "Fit timeline", self.fit_timeline)
-        button("minus", "Zoom out", lambda: self.zoom.setValue(self.zoom.value() - 10))
+        title_icon = QLabel()
+        title_icon.setPixmap(timeline_icon("captions", "#d9d8ea").pixmap(22, 22))
+        row.addWidget(title_icon)
+        title_lbl = QLabel("Timeline")
+        title_lbl.setProperty("studioHeading", True)
+        row.addWidget(title_lbl)
+        row.addSpacing(4)
+        button("scissors", "Split selected sound at playhead (S)", self.split_selected, text="Split (S)")
+        button("minus", "Zoom out", lambda: self.zoom.setValue(self.zoom.value() - 10), text="Zoom −")
+        button("plus", "Zoom in", lambda: self.zoom.setValue(self.zoom.value() + 10), text="Zoom +")
         self.zoom = QSlider(Qt.Orientation.Horizontal)
         self.zoom.setObjectName("timelineZoom")
         self.zoom.setRange(20, 200)
         self.zoom.setValue(40)
-        self.zoom.setFixedWidth(78)
+        self.zoom.setFixedWidth(65)
         self.zoom.setAccessibleName("Timeline zoom")
         row.addWidget(self.zoom)
-        button("plus", "Zoom in", lambda: self.zoom.setValue(self.zoom.value() + 10))
+        separator()
+        self.undo_button = button("undo", "Undo timeline edit (Ctrl+Z)", self.undo)
+        self.redo_button = button("redo", "Redo timeline edit (Ctrl+Y)", self.redo)
+        button("trash", "Delete selected clip (Delete)", self.delete_selected)
+        button("expand", "Fit timeline", self.fit_timeline)
+        self.record_button = button("mic", "Record microphone to sound track", self.toggle_recording, checked=False)
+        self.mute = button("headphones", "Mute preview audio", checked=False)
+        self.mute.toggled.connect(page.audio_output.setMuted)
+        page.audio_output.mutedChanged.connect(self.mute.setChecked)
+        self.snapping = button("link", "Snap clips to edges (hold Alt to bypass)", checked=True)
+        self.add_sound_button = button("add", "Add sound effect / import media", self.add_menu)
+        self.show_video = button("video", "Show video thumbnails", checked=True)
+        self.show_wave = button("wave", "Show audio waveform", checked=True)
+        for control in (self.undo_button, self.redo_button, self.record_button, self.mute,
+                        self.add_sound_button, self.show_video, self.show_wave, self.snapping):
+            control.hide()
+        # Less frequent actions remain available from the timeline context menu
+        # and the existing keyboard shortcuts.
+        for control in tools.findChildren(QToolButton):
+            if control.property("timelineIcon") in ("trash", "expand"):
+                control.hide()
+        row.addStretch()
+        self.clock = QLabel("00:00:00.000")
+        self.clock.setObjectName("timelineClock")
+        self.clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.clock.setFixedSize(92, 24)
+        row.addWidget(self.clock)
+        tools.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        def toolbar_menu(point):
+            menu = QMenu(tools)
+            menu.addAction("Undo", self.undo)
+            menu.addAction("Redo", self.redo)
+            menu.addAction("Delete selected clip", self.delete_selected)
+            menu.addAction("Fit timeline", self.fit_timeline)
+            menu.addAction("Record microphone", self.record_button.click)
+            menu.addAction("Import audio / sound effect?", self.add_sound_dialog)
+            for control in (self.show_video, self.show_wave, self.snapping, self.mute):
+                action = menu.addAction(control.toolTip())
+                action.setCheckable(True)
+                action.setChecked(control.isChecked())
+                action.toggled.connect(control.setChecked)
+            menu.exec(tools.mapToGlobal(point))
+        tools.customContextMenuRequested.connect(toolbar_menu)
         layout.addWidget(tools)
         self.canvas = TimelineCanvas(self)
         self.track_scroll = QScrollArea()
@@ -182,12 +232,17 @@ class StudioTimeline(QFrame):
         self.show_video.toggled.connect(self.canvas.update)
         self.show_wave.toggled.connect(self.canvas.update)
         self.player.positionChanged.connect(lambda _: self.canvas.update())
+        self.player.positionChanged.connect(self._update_clock)
         self.player.durationChanged.connect(self._duration_changed)
         self.player.sourceChanged.connect(self._source_changed)
         self.audio_preview = TimelineAudioPlayer(self)
         QApplication.instance().aboutToQuit.connect(self._stop_jobs)
         QApplication.instance().aboutToQuit.connect(self.stop_background_work)
         QApplication.instance().aboutToQuit.connect(self.audio_preview.stop)
+
+    def _update_clock(self, position):
+        seconds = position // 1000
+        self.clock.setText(f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}.{position % 1000:03d}")
 
     def media_duration(self):
         return self._original_duration or self.player.duration()
@@ -222,7 +277,7 @@ class StudioTimeline(QFrame):
     def _color_icon(self, control):
         color = "#bac5d3" if self.dark else "#596e88"
         if control.property("timelineAccent"):
-            color = "#123546" if control.isChecked() or control.property("recordingControl") else "#35c6cc"
+            color = "#ffffff" if control.isChecked() else "#c093ee"
         control.setIcon(timeline_icon(control.property("timelineIcon"), color))
 
     def resizeEvent(self, event):
@@ -324,9 +379,14 @@ class StudioTimeline(QFrame):
         job.deleteLater()
 
     def snapshot(self):
-        return {"clips": [asdict(clip) for clip in self.sound_clips],
-                "subtitles": [asdict(line) for line in self.page.subtitle_lines],
-                "audio_paths": list(getattr(self.page, "_line_audio_paths", []))}
+        return {
+            "clips": [asdict(clip) for clip in self.sound_clips],
+            "subtitles": [asdict(line) for line in self.page.subtitle_lines],
+            "audio_paths": list(getattr(self.page, "_line_audio_paths", [])),
+            "motion": self.page.current_text_motion().to_dict() if hasattr(self.page, "current_text_motion") else None,
+            "banner": self.page.current_motion_banner().to_dict() if hasattr(self.page, "current_motion_banner") else None,
+            "promo": self.page.current_product_promo().to_dict() if hasattr(self.page, "current_product_promo") else None,
+        }
 
     def commit(self, before):
         after = self.snapshot()
@@ -369,6 +429,17 @@ class StudioTimeline(QFrame):
             self.page.subtitle_lines = lines
             self.page._line_audio_paths = restored_paths
             self.page._refresh_subtitle_table()
+        if snapshot.get("motion") and hasattr(self.page, "update_motion_window"):
+            self.page.update_motion_window(snapshot["motion"]["start"], snapshot["motion"]["end"])
+        if snapshot.get("promo") and hasattr(self.page, "update_promo_window"):
+            self.page.update_promo_window(snapshot["promo"]["start"], snapshot["promo"]["end"])
+        if snapshot.get("banner"):
+            self.page._banner_copies = list(snapshot["banner"].get("copies", ()))
+            config = snapshot["banner"]
+            self.page.banner_panel.custom_position = (config.get("x_ratio"), config.get("y_ratio"), config.get("canvas_ratio", 0.))
+            self.page.banner_panel.position.setCurrentText(config["position"])
+            self.page.banner_panel.enabled.setChecked(snapshot["banner"]["enabled"])
+            self.page.update_banner_window(snapshot["banner"]["start"], snapshot["banner"]["end"])
         self.selection = None
         self._notify(subtitles_changed)
 
@@ -442,6 +513,14 @@ class StudioTimeline(QFrame):
         self.commit(before)
 
     def duplicate_selected(self):
+        if self.selection and self.selection[0] == "banner":
+            before = self.snapshot()
+            source = self.page.motion_banners()[self.selection[1]]
+            key = self.page.duplicate_banner(self.selection[1])
+            self.page.set_banner_window(key, source.end, source.end + source.end - source.start)
+            self.selection = ("banner", key)
+            self.commit(before)
+            return
         clip = self.selected_sound()
         if clip:
             self.add_clip(replace(clip, id=uuid.uuid4().hex, start=clip.end))
@@ -453,6 +532,12 @@ class StudioTimeline(QFrame):
         kind, key = self.selection
         if kind == "sound":
             self.sound_clips = [c for c in self.sound_clips if c.id != key]
+        elif kind == "banner":
+            if key == 0:
+                self.page.banner_panel.enabled.setChecked(False)
+            else:
+                del self.page._banner_copies[key - 1]
+                self.page._on_banner_changed()
         elif kind in ("subtitle", "voice") and 0 <= key < len(self.page.subtitle_lines):
             del self.page.subtitle_lines[key]
             if key < len(self.page._line_audio_paths):
@@ -471,6 +556,10 @@ class StudioTimeline(QFrame):
         for clip in self.sound_clips:
             if clip.id != ignore:
                 edges.extend((clip.start, clip.end))
+        if ignore != "banner" and hasattr(self.page, "current_motion_banner"):
+            for banner in self.page.motion_banners():
+                if banner.enabled:
+                    edges.extend((banner.start, banner.end))
         candidates = [edge - offset for edge in edges for offset in (0, duration)]
         closest = min(candidates, key=lambda value: abs(value - time))
         return closest if abs(closest - time) * self.canvas.scale() < 8 else time
@@ -501,6 +590,46 @@ class StudioTimeline(QFrame):
                                       min(old.source_duration, old.source_in + (target - old.start) * old.speed))
             clip.fade_in = min(old.fade_in, clip.duration)
             clip.fade_out = min(old.fade_out, clip.duration)
+        elif kind == "banner":
+            root = drag["before"].get("banner") or {}
+            old = drag.get("banner_original") or (root if key == 0 else root["copies"][key - 1])
+            start, end = old.get("start", 0), old.get("end", 20)
+            if edge == "move":
+                new_start = max(0, start + delta if bypass_snap else self.snap(start + delta, end - start, "banner"))
+                start, end = new_start, new_start + end - start
+            elif edge == "left":
+                start = max(0, min(end - .5, start + delta))
+            else:
+                end = max(start + .5, end + delta)
+            self.page.set_banner_window(key, start, end)
+        elif kind == "motion" and hasattr(self.page, "update_motion_window"):
+            old_m = drag["before"].get("motion") or {}
+            start0, end0 = old_m.get("start", 0.0), old_m.get("end", 10.0)
+            dur = max(0.5, end0 - start0)
+            if edge == "move":
+                ns = max(0.0, start0 + delta if bypass_snap else self.snap(start0 + delta, dur, "motion"))
+                ne = ns + dur
+            elif edge == "left":
+                target = start0 + delta if bypass_snap else self.snap(start0 + delta, ignore="motion")
+                ns, ne = max(0.0, min(end0 - 0.5, target)), end0
+            else:
+                target = end0 + delta if bypass_snap else self.snap(end0 + delta, ignore="motion")
+                ns, ne = start0, max(start0 + 0.5, target)
+            self.page.update_motion_window(ns, ne)
+        elif kind == "promo" and hasattr(self.page, "update_promo_window"):
+            old_p = drag["before"].get("promo") or {}
+            start0, end0 = old_p.get("start", 0.0), old_p.get("end", 10.0)
+            dur = max(0.5, end0 - start0)
+            if edge == "move":
+                ns = max(0.0, start0 + delta if bypass_snap else self.snap(start0 + delta, dur, "promo"))
+                ne = ns + dur
+            elif edge == "left":
+                target = start0 + delta if bypass_snap else self.snap(start0 + delta, ignore="promo")
+                ns, ne = max(0.0, min(end0 - 0.5, target)), end0
+            else:
+                target = end0 + delta if bypass_snap else self.snap(end0 + delta, ignore="promo")
+                ns, ne = start0, max(start0 + 0.5, target)
+            self.page.update_promo_window(ns, ne)
         elif 0 <= key < len(self.page.subtitle_lines):
             line = self.page.subtitle_lines[key]
             old = drag["before"]["subtitles"][key]
@@ -586,6 +715,29 @@ class StudioTimeline(QFrame):
         self.stop_background_work()
 
     def edit_properties(self):
+        if self.selection and self.selection[0] == "banner":
+            key = self.selection[1]
+            if key:
+                config = self.page.motion_banners()[key]
+                dialog = QDialog(self)
+                dialog.setObjectName("soundClipDialog")
+                dialog.setWindowTitle("Motion Banner timing")
+                layout = QFormLayout(dialog)
+                start, end = QDoubleSpinBox(), QDoubleSpinBox()
+                for name, spin, value in (("Start", start, config.start), ("End", end, config.end)):
+                    spin.setRange(0, 86400); spin.setDecimals(3); spin.setSuffix(" s"); spin.setValue(value)
+                    layout.addRow(name, spin)
+                buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+                layout.addRow(buttons)
+                buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject)
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    before = self.snapshot()
+                    self.page.set_banner_window(key, start.value(), max(start.value() + .5, end.value()))
+                    self.commit(before)
+                return
+            self.page.inspector_tabs.setCurrentIndex(5)
+            self.page.banner_panel.start.setFocus()
+            return
         clip = self.selected_sound()
         if not clip and not self.selection:
             self.page.log("Select a sound or subtitle clip to edit its properties.")

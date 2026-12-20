@@ -18,6 +18,39 @@ globalThis.KhmerGeminiDOM = {
       '[contenteditable="true"][role="textbox"], [contenteditable="true"][aria-label], textarea[aria-label]'
     )].find(element => this.visible(element) && !element.closest("[data-studio-banner]"));
   },
+  response(doc, requestId) {
+    const generating = [...doc.querySelectorAll(
+      'button[data-test-id="stop-button"], button[aria-label*="Stop response"], button[aria-label*="Stop generating"]'
+    )].some(button => this.visible(button));
+    // Read model replies only. The composer and user prompt contain the same
+    // request ID, but must never be mistaken for a translation.
+    const replies = [...doc.querySelectorAll(
+      'model-response, [data-message-author-role="model"], .model-response-text, response-container, message-content'
+    )].filter(el => !el.closest("user-query, rich-textarea")).reverse();
+    for (const reply of replies) {
+      const candidates = [];
+      for (const code of reply.querySelectorAll("code, pre, code-block")) {
+        const raw = (code.textContent || "").replace(/\r\n?/g, "\n").trim();
+        const visibleText = this.text(code);
+        if (visibleText) candidates.push(visibleText);
+        if (raw && raw !== visibleText) candidates.push(raw);
+      }
+      candidates.push(this.text(reply));
+      for (const candidate of candidates) {
+        if (!candidate.includes(requestId)) continue;
+        const start = candidate.indexOf("{");
+        const end = candidate.lastIndexOf("}");
+        if (start < 0 || end < start) continue;
+        try {
+          const body = JSON.parse(candidate.slice(start, end + 1));
+          if (body.request_id === requestId && Array.isArray(body.translations)) {
+            return {kind: "response", text: candidate.slice(start, end + 1), generating};
+          }
+        } catch (_) { /* Incomplete streamed JSON; wait for more text. */ }
+      }
+    }
+    return {kind: "waiting", text: "", generating};
+  },
   fill(doc, editor, prompt) {
     if (this.text(editor)) throw new Error("Gemini already has a draft. Open a new chat, then retry from the studio.");
     editor.focus();

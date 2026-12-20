@@ -27,7 +27,7 @@ import wave
 
 import requests as _requests
 
-from modules.khmer_text_normalizer import normalize_for_kiri, normalize_for_tts
+from modules.khmer_text_normalizer import normalize_for_kiri, normalize_for_tts, normalize_for_voxpocket
 from modules.speech_pacing import split_sentences, story_cues
 from modules.speech_retry import retry_after_seconds
 from modules.video_processor import _ffmpeg_bin
@@ -87,11 +87,12 @@ class TextToSpeechError(Exception):
 class SpeechServiceUnavailable(TextToSpeechError):
     """Service-wide failure that pauses/defers remaining subtitle batch lines."""
 
-    def __init__(self, message, *, failure_kind="", retry_after=None, retryable=True):
+    def __init__(self, message, *, failure_kind="", retry_after=None, retryable=True, interrupted=False):
         super().__init__(message)
         self.failure_kind = failure_kind
         self.retry_after = retry_after
         self.retryable = retryable
+        self.interrupted = interrupted
 
 
 class EdgeSpeechUnavailable(SpeechServiceUnavailable):
@@ -148,11 +149,88 @@ class VoiceCloneEngine:
         return f"👤 {name}"
 
     def availability(self, profile=None) -> tuple[bool, str]:
+        if profile and profile.get("provider") == "voxpocket":
+            from modules.voxpocket import voxpocket_engine
+            return voxpocket_engine.availability(profile.get("voxpocket_checkpoint", ""))
         if profile and profile.get("provider") == "seed-vc":
             from modules.seed_voice import seed_voice_cloner
-            return seed_voice_cloner.availability()
+            return seed_voice_cloner.availability(profile.get("seed_checkpoint", ""))
         from modules.voice_cloning import openvoice_cloner
         return openvoice_cloner.availability()
+
+    def _generate_voxpocket(self, text, profile, speed, pitch_semitones, out_path,
+                            progress_cb, pacing_mode, hook_sentences,
+                            hook_speed_boost, dramatic_pause_ms):
+        from modules.voxpocket import voxpocket_engine, validate_reference
+        from modules.voice_cloning import export_clone, VoiceCloningError
+        if not text or not text.strip():
+            raise TextToSpeechError("Enter Khmer text before generating speech.")
+        if not math.isfinite(speed) or not 0.5 <= speed <= 2.0:
+            raise TextToSpeechError("Voice speed must be between 0.5x and 2.0x.")
+        if not math.isfinite(pitch_semitones) or not -12 <= pitch_semitones <= 12:
+            raise TextToSpeechError("Voice pitch must be between -12 and +12 semitones.")
+        sample = profile.get("sample_path", "")
+        transcript = profile.get("reference_text", "")
+        checkpoint = profile.get("voxpocket_checkpoint", "")
+        destination = Path(out_path or os.path.join(AUDIO_DIR, f"voxpocket_{uuid.uuid4().hex[:10]}.wav")).resolve()
+        if destination == Path(sample).resolve():
+            raise TextToSpeechError("Choose an output different from the reference sample.")
+        if destination.suffix.lower() not in (".wav", ".mp3"):
+            raise TextToSpeechError("VoxPocket audio must be saved as WAV or MP3.")
+        normalized = normalize_for_voxpocket(text) or text
+        segments = []
+        if pacing_mode == "story":
+            segments = [(cue.text, max(.5, min(2., speed * cue.speed_factor)),
+                         max(-12., min(12., pitch_semitones + cue.pitch_semitones)), cue.pause_ms)
+                        for cue in story_cues(normalized, dramatic_pause_ms=dramatic_pause_ms)]
+        else:
+            blocks = normalized.split("|||") if "dramatic" in pacing_mode else [normalized]
+            sentence_index = 0
+            for index, block in enumerate(blocks):
+                for sentence in split_sentences(block):
+                    rate = min(2., speed + hook_speed_boost) if "hook" in pacing_mode and sentence_index < hook_sentences else speed
+                    segments.append((sentence, rate, pitch_semitones, 0))
+                    sentence_index += 1
+                if index < len(blocks) - 1:
+                    segments.append(("", speed, pitch_semitones, dramatic_pause_ms))
+        if not any(part.strip() for part, _, _, _ in segments):
+            raise TextToSpeechError("Enter Khmer words before generating speech.")
+        if any(len(part) > 400 for part, _, _, _ in segments):
+            raise TextToSpeechError("VoxPocket is experimental: split long text into sentences of at most 400 characters.")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        notify = progress_cb or (lambda _: None)
+        try:
+            validate_reference(sample, transcript)
+            with TemporaryDirectory(prefix="voxpocket_audio_", dir=destination.parent) as temporary:
+                combined = Path(temporary) / "combined.wav"
+                with wave.open(str(combined), "wb") as joined:
+                    joined.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                    for index, (part, rate, pitch, pause) in enumerate(segments):
+                        if not part:
+                            joined.writeframes(b"\0\0" * max(0, int(pause * 48)))
+                            continue
+                        notify(f"VoxPocket [{index + 1}/{len(segments)}] generating locally…")
+                        raw = Path(temporary) / "generated.wav"
+                        adjusted, pcm = Path(temporary) / "adjusted.wav", Path(temporary) / "pcm.wav"
+                        if checkpoint:
+                            voxpocket_engine.synthesize(part, sample, transcript, raw, notify, checkpoint=checkpoint)
+                        else:
+                            voxpocket_engine.synthesize(part, sample, transcript, raw, notify)
+                        export_clone(raw, adjusted, rate, pitch)
+                        _decode_segment_pcm(str(adjusted), str(pcm))
+                        from modules.audio_continuity import append_pcm, trim_outer_silence
+                        trimmed = Path(temporary) / "trimmed.wav"
+                        trim_outer_silence(pcm, trimmed)
+                        append_pcm(joined, trimmed)
+                with wave.open(str(combined), "rb") as audio:
+                    duration = audio.getnframes() / audio.getframerate()
+                completed = Path(temporary) / ("complete" + destination.suffix.lower())
+                export_clone(combined, completed)
+                os.replace(completed, destination)
+            return TTSResult(str(destination), profile["name"], speed, pitch_semitones,
+                             duration_sec=duration, engine_used="voxpocket-clone")
+        except (VoiceCloningError, OSError, subprocess.SubprocessError, wave.Error) as exc:
+            raise TextToSpeechError(str(exc)) from exc
 
     def generate(
         self,
@@ -167,6 +245,10 @@ class VoiceCloneEngine:
         hook_speed_boost: float = 0.25,
         dramatic_pause_ms: int = 700,
     ) -> TTSResult:
+        if profile.get("provider") == "voxpocket":
+            return self._generate_voxpocket(text, profile, speed, pitch_semitones, out_path,
+                                            progress_cb, pacing_mode, hook_sentences,
+                                            hook_speed_boost, dramatic_pause_ms)
         if profile.get("provider") == "kiri":
             if out_path and profile.get("sample_path") and (
                 os.path.realpath(out_path) == os.path.realpath(profile["sample_path"])
@@ -192,9 +274,11 @@ class VoiceCloneEngine:
         )
         converter = openvoice_cloner
         engine_used = "openvoice-clone"
+        checkpoint = ""
         if profile.get("provider") == "seed-vc":
             from modules.seed_voice import seed_voice_cloner
             converter = seed_voice_cloner
+            checkpoint = profile.get("seed_checkpoint", "")
             engine_used = "seed-vc-clone"
 
         if not text or not text.strip():
@@ -221,10 +305,19 @@ class VoiceCloneEngine:
         try:
             converter.require_available()
             with TemporaryDirectory(prefix="voice_clone_", dir=AUDIO_DIR) as temp:
-                notify("Checking reference audio (8-second samples are supported)…")
-                sample = prepare_reference_cached(sample_path, os.path.join(temp, "reference.wav"))
-                for warning in sample.warnings:
-                    notify(warning)
+                if checkpoint:
+                    # Training binds the exact prepared WAV to its weights. A second
+                    # trim or PCM conversion here would change that fingerprint.
+                    ready, message = converter.availability(checkpoint)
+                    if not ready:
+                        raise VoiceCloningError(message)
+                    reference = sample_path
+                else:
+                    notify("Checking reference audio (8-second samples are supported)…")
+                    sample = prepare_reference_cached(sample_path, os.path.join(temp, "reference.wav"))
+                    for warning in sample.warnings:
+                        notify(warning)
+                    reference = sample.file_path
 
                 base_voice = _MALE_BASE if profile.get("gender") == "male" else _FEMALE_BASE
                 source = os.path.join(temp, "source.mp3" if pacing_mode == "normal" and base_engine == "edge-tts" else "source.wav")
@@ -269,7 +362,8 @@ class VoiceCloneEngine:
                     _gen_source(alternate)
 
                 converted = os.path.join(temp, "converted.wav")
-                converter.convert(source, sample.file_path, converted, progress_cb)
+                options = {"checkpoint": checkpoint} if checkpoint else {}
+                converter.convert(source, reference, converted, progress_cb, **options)
                 with wave.open(converted, "rb") as wf:
                     duration = wf.getnframes() / wf.getframerate() / speed
                 export_clone(converted, out_path, speed, pitch_semitones)
@@ -595,7 +689,7 @@ class TextToSpeech:
         edge_voice, pitch_offset, rate_offset_pct, _ = preset
         unpatched_gen = "generate" not in self.__dict__ and type(self).generate is TextToSpeech.generate
         unpatched_edge = "_generate_edge_tts" not in self.__dict__ and type(self)._generate_edge_tts is TextToSpeech._generate_edge_tts
-        unpatched_pitch = "_apply_pitch_shift" not in self.__dict__ and type(self)._apply_pitch_shift is TextToSpeech._apply_pitch_shift
+        unpatched_pitch = apply_story or ("_apply_pitch_shift" not in self.__dict__ and type(self)._apply_pitch_shift is TextToSpeech._apply_pitch_shift)
 
         with TemporaryDirectory(prefix="tts_pacing_", dir=os.path.dirname(os.path.abspath(out_path))) as tmp_dir:
             audio_files: list[Optional[str]] = [None] * len(segments_info)
@@ -641,7 +735,10 @@ class TextToSpeech:
                     synthesize_edge_segments(edge_reqs, progress_cb, max_concurrency=8)
                 except EdgeSpeechError as exc:
                     if exc.service_unavailable:
-                        raise EdgeSpeechUnavailable(str(exc), failure_kind=exc.failure_kind, retry_after=exc.retry_after) from exc
+                        raise EdgeSpeechUnavailable(
+                            str(exc), failure_kind=exc.failure_kind, retry_after=exc.retry_after,
+                            interrupted=getattr(exc, "interrupted", False),
+                        ) from exc
                     raise TextToSpeechError(str(exc)) from exc
 
                 if len(decode_jobs) > 1:
@@ -743,7 +840,10 @@ class TextToSpeech:
             synthesize_edge(text, edge_voice, rate_str, out_path, progress_cb, pitch=f"{pitch_hz:+d}Hz")
         except EdgeSpeechError as exc:
             if exc.service_unavailable:
-                raise EdgeSpeechUnavailable(str(exc), failure_kind=exc.failure_kind, retry_after=exc.retry_after) from exc
+                raise EdgeSpeechUnavailable(
+                    str(exc), failure_kind=exc.failure_kind, retry_after=exc.retry_after,
+                    interrupted=getattr(exc, "interrupted", False),
+                ) from exc
             raise TextToSpeechError(str(exc)) from exc
 
         if abs(pitch_shift) > 0.01 or not out_path.lower().endswith(".mp3"):

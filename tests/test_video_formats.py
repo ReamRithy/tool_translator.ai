@@ -114,6 +114,42 @@ class VideoFormatTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validated_video_size((float("nan"), 200))
 
+    def test_exported_video_with_overlays_uses_yuv420p_for_media_player_compatibility(self):
+        import json
+        import wave
+        dub = self.root / "dub.wav"
+        with wave.open(str(dub), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            wav.writeframes(b"\x01\x00" * 48000)
+        srt = self.root / "subs.srt"
+        srt.write_text("1\n00:00:00,100 --> 00:00:00,900\nសួស្តី\n", encoding="utf-8")
+        logo = self.root / "logo.png"
+        from PyQt6.QtGui import QColor, QImage
+        img = QImage(40, 40, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QColor("#ffffff"))
+        img.save(str(logo), "PNG")
+        out = self.root / "exported.mp4"
+        self.processor.merge_audio_into_video(
+            self.source,
+            str(dub),
+            str(out),
+            srt_path=str(srt),
+            burn_subtitles=True,
+            text_motion={"enabled": True, "text": "សូមស្វាគមន៍", "direction": "right", "speed": 120, "start": 0.0, "end": 1.0},
+            product_promo={"enabled": True, "image_path": str(logo), "position": "Top right", "width_pct": 18, "opacity_pct": 90, "start": 0.0, "end": 1.0},
+        )
+        probe = _run([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,profile,pix_fmt",
+            "-of", "json", str(out),
+        ])
+        stream = json.loads(probe.stdout.decode())["streams"][0]
+        self.assertEqual(stream["codec_name"], "h264")
+        self.assertEqual(stream["pix_fmt"], "yuv420p")
+        self.assertNotIn("4:4:4", stream.get("profile", ""))
+
 
 class VideoFormatMenuTests(unittest.TestCase):
     @classmethod

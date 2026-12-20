@@ -1,9 +1,35 @@
 """Bounded retry delays shared by speech providers and subtitle batches."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import math
+
+
+@dataclass(frozen=True)
+class SpeechRequestBudget:
+    max_attempts: int
+    max_concurrency: int
+
+
+_request_budget = ContextVar("speech_request_budget", default=None)
+
+
+def current_speech_budget():
+    return _request_budget.get()
+
+
+@contextmanager
+def speech_request_budget(*, max_attempts=1, max_concurrency=1):
+    """Let the batch own retries and divide its request limit between workers."""
+    budget = SpeechRequestBudget(max(1, max_attempts), max(1, max_concurrency))
+    token = _request_budget.set(budget)
+    try:
+        yield
+    finally:
+        _request_budget.reset(token)
 
 
 def retry_after_seconds(value, *, now=None):

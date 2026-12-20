@@ -117,8 +117,10 @@ class VideoPlaybackTests(unittest.TestCase):
         self.assertAlmostEqual(self.page.player.position(), 2000, delta=20)
         # A timeline pixel spans several milliseconds; the clock uses the
         # actual seek position, which can be just before the next second.
-        second = self.page.player.position() // 1000
-        self.assertEqual(self.page.preview_time_label.text(), f"00:00:{second:02d} / 00:00:04")
+        position = self.page.player.position()
+        second, millisecond = divmod(position, 1000)
+        self.assertEqual(self.page.preview_time_label.text(),
+                         f"00:00:{second:02d}.{millisecond:03d} / 00:00:04.000")
         old_x = canvas.x_at(2000)
         timeline.zoom.setValue(120)
         self.assertGreater(canvas.x_at(2000), old_x)

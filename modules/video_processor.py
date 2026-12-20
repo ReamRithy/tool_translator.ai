@@ -114,7 +114,7 @@ class VideoProcessor:
     def build_dubbed_track(self, segments: List[Tuple[float, str]], total_duration: float,
                             out_path: Optional[str] = None,
                             progress_cb: Optional[Callable[[str], None]] = None,
-                            *, cache_dir=None, max_tempo=None) -> str:
+                            *, cache_dir=None, max_tempo=None, min_tempo=None, breath_ms=0) -> str:
         """
         Build one continuous dubbed audio track from per-subtitle voice clips.
 
@@ -137,7 +137,7 @@ class VideoProcessor:
                 return build_synced_track(
                     segments, total_duration, out_path, self.ffmpeg,
                     cache_dir or os.path.join(AUDIO_DIR, "subtitle_sync_cache"), progress_cb,
-                    max_tempo=max_tempo,
+                    max_tempo=max_tempo, min_tempo=min_tempo, breath_ms=breath_ms,
                 )
             except SubtitleSyncError as exc:
                 self.last_sync_issues = exc.issues
@@ -232,7 +232,8 @@ class VideoProcessor:
                                 video_masks=None, video_size=None,
                                 video_fit="fit", sound_effects=None,
                                 dialogue_intervals=None, original_audio_ranges=None,
-                                duck_background: bool = False) -> str:
+                                duck_background: bool = False,
+                                text_motion=None, product_promo=None, motion_banner=None) -> str:
         """
         Mux dubbed audio into the video, optionally burning Khmer subtitles.
 
@@ -343,12 +344,16 @@ class VideoProcessor:
                 source_size = self.get_display_size(video_path)
                 output_size = tuple(video_size) if video_size else source_size
                 anchor = caption_anchor(masks, source_size, output_size, video_fit)
+                if motion_banner:
+                    from modules.motion_banner import MotionBannerConfig, banner_caption_anchor, banner_instances
+                    for instance in banner_instances(MotionBannerConfig.from_dict(motion_banner)):
+                        anchor = banner_caption_anchor(anchor, instance, *output_size)
                 captions = SubtitleGenerator().parse_srt(srt_path)
                 ass_path = os.path.join(temporary, "captions.ass")
                 write_phrase_ass(captions, ass_path, output_size, anchor)
                 if not sizing_filters:
                     video_filters.extend([
-                        "scale=w='max(2,trunc(iw*sar/2)*2)':h=ih", "setsar=1",
+                        "scale=w='max(2,trunc(iw*sar/2)*2)':h='max(2,trunc(ih/2)*2)'", "setsar=1",
                     ])
                 vf = f"ass='{_esc(ass_path)}'"
                 video_filters.append(vf)
@@ -356,7 +361,7 @@ class VideoProcessor:
                     progress_cb("Burning Khmer subtitles into video…")
             if audio_duration > video_duration:
                 video_filters.append(f"tpad=stop_mode=clone:stop_duration={audio_duration - video_duration + 0.05:.6f}")
-            vcodec_args = (["-vf", ",".join(video_filters), "-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+            vcodec_args = (["-vf", ",".join(video_filters), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
                            if video_filters else ["-c:v", "copy"])
 
             # Audio filter — light loudness normalisation only
@@ -384,15 +389,88 @@ class VideoProcessor:
                               "dropout_transition=0:normalize=0,"
                               f"alimiter=limit={0.89 if duck_background else 0.95}:level=0:latency=1[mixed]"]
             video_map = "0:v:0"
+            extra_inputs = []
+            next_input_idx = (3 if background_path else 2) + (1 if will_attach else 0)
+            complex_parts = []
             if masks:
-                graph = mask_filter_graph(masks, video_filters)
+                complex_parts.append(mask_filter_graph(masks, video_filters))
+                video_map = "[masked]"
+            elif video_filters and (text_motion or product_promo or motion_banner):
+                complex_parts.append(f"[0:v:0]{','.join(video_filters)}[base_v]")
+                video_map = "[base_v]"
+
+            overlay_specs = []
+            if text_motion or product_promo:
+                from modules.overlay_effects import (
+                    ProductPromoConfig, TextMotionConfig,
+                    render_motion_text_image, render_product_promo_image,
+                )
+                out_w, out_h = tuple(video_size) if video_size else self.get_display_size(video_path)
+                motion_cfg = TextMotionConfig.from_dict(text_motion) if isinstance(text_motion, dict) else text_motion
+                if motion_cfg and motion_cfg.enabled:
+                    m_img = render_motion_text_image(motion_cfg, out_w, out_h)
+                    m_path = os.path.join(temporary, "motion_text.png")
+                    m_img.save(m_path, "PNG")
+                    mx, my = motion_cfg.ffmpeg_xy_expr(out_w, out_h, m_img.width(), m_img.height())
+                    overlay_specs.append((
+                        m_path,
+                        f"overlay=x='{mx}':y='{my}':enable='between(t\\,{motion_cfg.start:.3f}\\,{motion_cfg.end:.3f})':format=auto",
+                    ))
+                promo_cfg = ProductPromoConfig.from_dict(product_promo) if isinstance(product_promo, dict) else product_promo
+                if promo_cfg and promo_cfg.enabled:
+                    p_img = render_product_promo_image(promo_cfg, out_w)
+                    if not p_img.isNull():
+                        p_path = os.path.join(temporary, "logo_overlay.png")
+                        p_img.save(p_path, "PNG")
+                        px, py = promo_cfg.corner_xy(out_w, out_h, p_img.width(), p_img.height())
+                        overlay_specs.append((
+                            p_path,
+                            f"overlay=x={px}:y={py}:enable='between(t\\,{promo_cfg.start:.3f}\\,{promo_cfg.end:.3f})':format=auto",
+                        ))
+
+            for idx, (img_path, expr) in enumerate(overlay_specs):
+                extra_inputs.extend(["-i", img_path])
+                out_label = f"[ov_{idx}]"
+                input_label = video_map if video_map.startswith("[") else f"[{video_map}]"
+                complex_parts.append(f"{input_label}[{next_input_idx}:v]{expr}{out_label}")
+                video_map = out_label
+                next_input_idx += 1
+
+            if motion_banner:
+                from modules.motion_banner import MotionBannerConfig, banner_geometry, render_banner_clip, banner_instances
+                for banner_index, banner in enumerate(banner_instances(MotionBannerConfig.from_dict(motion_banner))):
+                    if banner.enabled:
+                        out_w, out_h = tuple(video_size) if video_size else self.get_display_size(video_path)
+                        clip_path = os.path.join(temporary, f"motion_banner_{banner_index}.mov")
+                        render_banner_clip(banner, out_w, out_h, self.ffmpeg, clip_path, progress_cb)
+                        rect = banner_geometry(banner, out_w, out_h)
+                        # Pad a repeated cycle with transparency; the card animation stays identical.
+                        repeat = banner.repeat_seconds >= banner.end - banner.start
+                        extra_inputs.extend((["-stream_loop", "-1"] if repeat else []) + ["-i", clip_path])
+                        cycle = banner.end - banner.start
+                        source_label = f"[{next_input_idx}:v]"
+                        if repeat:
+                            # loop the visible clip, spacing each occurrence using timestamp remapping.
+                            gap = banner.repeat_seconds - cycle
+                            fps = 24
+                            count = max(1, math.ceil(cycle * fps))
+                            complex_parts.append(f"{source_label}setpts=PTS+floor(N/{count})*{gap:.6f}/TB+{banner.start:.6f}/TB[banner_v_{banner_index}]")
+                        else:
+                            complex_parts.append(f"{source_label}setpts=PTS+{banner.start:.6f}/TB[banner_v_{banner_index}]")
+                        source_label = video_map if video_map.startswith("[") else f"[{video_map}]"
+                        duration = banner.end - banner.start
+                        enable = (f"gte(t\\,{banner.start:.6f})*lt(mod(t-{banner.start:.6f}\\,{banner.repeat_seconds:.6f})\\,{duration:.6f})"
+                                  if repeat else f"between(t\\,{banner.start:.6f}\\,{banner.end:.6f})")
+                        complex_parts.append(f"{source_label}[banner_v_{banner_index}]overlay=x={round(rect.x())}:y={round(rect.y())}:eof_action=pass:enable='{enable}':format=auto[banner_out_{banner_index}]")
+                        video_map = f"[banner_out_{banner_index}]"
+                        next_input_idx += 1
+
+            if complex_parts:
+                graph = ";".join(complex_parts)
                 if background_path:
-                    # One complex graph for both video masking and AI audio mixing.
                     graph += ";" + audio_args[1]
                     audio_args = []
-                vcodec_args = ["-filter_complex", graph, "-c:v", "libx264",
-                               "-preset", "fast", "-crf", "18"]
-                video_map = "[masked]"
+                vcodec_args = ["-filter_complex", graph, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
             subtitle_index = 3 if background_path else 2
             cmd = [
                 self.ffmpeg, "-y",
@@ -400,6 +478,7 @@ class VideoProcessor:
                 "-i", dubbed_audio_path,
                 *(["-i", background_path] if background_path else []),
                 *(["-i", srt_path] if will_attach else []),
+                *extra_inputs,
                 "-map", video_map,
                 "-map", audio_map,
                 *(["-map", f"{subtitle_index}:s:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=khm",
@@ -428,7 +507,7 @@ class VideoProcessor:
 
     def export_timeline_video(self, video_path, out_path, sound_effects=None, progress_cb=None,
                               *, srt_path=None, burn_subtitles=False, video_masks=None,
-                              video_size=None, video_fit="fit"):
+                              video_size=None, video_fit="fit", text_motion=None, product_promo=None, motion_banner=None):
         """Render sound editing over original audio, including silent source videos."""
         from modules.timeline_audio import validated_clips, media_has_audio, render_sound_mix
         clips = validated_clips(sound_effects)
@@ -441,7 +520,9 @@ class VideoProcessor:
             return self.merge_audio_into_video(
                 video_path, mixed, out_path, srt_path=srt_path, burn_subtitles=burn_subtitles,
                 normalize_audio=False, video_masks=video_masks, video_size=video_size,
-                video_fit=video_fit, progress_cb=progress_cb,
+                video_fit=video_fit, text_motion=text_motion, product_promo=product_promo,
+                motion_banner=motion_banner,
+                progress_cb=progress_cb,
             )
 
     def preview_mask_frame(self, video_path, position=0, video_masks=None, progress_cb=None):
@@ -480,7 +561,7 @@ class VideoProcessor:
             complete = os.path.join(temp, "complete.mp4")
             _run([self.ffmpeg, "-nostdin", "-y", "-i", video_path,
                   "-filter_complex", mask_filter_graph(masks, sizing_filters), "-map", "[masked]",
-                  "-map", "0:a:0?", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                  "-map", "0:a:0?", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
                   "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", complete], progress_cb)
             os.replace(complete, out_path)
         return out_path

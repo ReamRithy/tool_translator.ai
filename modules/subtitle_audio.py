@@ -92,14 +92,43 @@ def _tempo_chain(tempo):
     while tempo > 2:
         filters.append("atempo=2")
         tempo /= 2
+    while tempo < 0.5:
+        filters.append("atempo=0.5")
+        tempo /= 0.5
     filters.append(f"atempo={tempo:.9f}")
     return ",".join(filters)
 
 
-def _fit(prepared, digest, available_frames, directory, ffmpeg, max_tempo):
+def _fit(prepared, digest, available_frames, directory, ffmpeg, max_tempo, min_tempo=None, reserve_frames=0):
     frames = _frames(prepared)
+    suffix = "" if (min_tempo is None and not reserve_frames) else f"_m{(min_tempo or 0):.3f}_r{reserve_frames}"
     if frames <= available_frames:
+        usable_frames = available_frames - min(max(0, reserve_frames), max(0, available_frames - frames))
+        if min_tempo is None or usable_frames <= frames:
+            return prepared, 1.0
+        target_tempo = max(float(min_tempo), frames / usable_frames)
+        if target_tempo >= 0.995:
+            return prepared, 1.0
+        destination = directory / f"fit{CACHE_VERSION}_{digest}_{available_frames}{suffix}.wav"
+        fitted_frames = _frames(destination)
+        if frames < fitted_frames <= usable_frames:
+            return destination, frames / fitted_frames
+        tempo = target_tempo
+        with tempfile.TemporaryDirectory(prefix="fit_", dir=directory) as temporary:
+            adjusted = Path(temporary) / "adjusted.wav"
+            for _ in range(4):
+                _run(ffmpeg, ["-i", prepared, "-af", _tempo_chain(tempo), "-c:a", "pcm_s16le", adjusted])
+                fitted_frames = _frames(adjusted)
+                if 0 < fitted_frames <= usable_frames:
+                    os.replace(adjusted, destination)
+                    return destination, frames / fitted_frames
+                if not fitted_frames:
+                    break
+                tempo = min(0.998, tempo * (fitted_frames / max(1, usable_frames)) * 1.003)
+                if tempo >= 0.995:
+                    break
         return prepared, 1.0
+
     required = frames / available_frames
     if max_tempo is not None and required > max_tempo:
         raise SubtitleSyncError(
@@ -107,13 +136,15 @@ def _fit(prepared, digest, available_frames, directory, ffmpeg, max_tempo):
             f"{available_frames / SAMPLE_RATE:.2f}s ({required:.2f}x needed). "
             "Shorten this Khmer translation or increase Voice Speed, then regenerate the line."
         )
-    destination = directory / f"fit{CACHE_VERSION}_{digest}_{available_frames}.wav"
+    destination = directory / f"fit{CACHE_VERSION}_{digest}_{available_frames}{suffix}.wav"
     fitted_frames = _frames(destination)
     if 0 < fitted_frames <= available_frames:
         return destination, frames / fitted_frames
     # WSOLA may add a few frames. Leave a small margin, then verify rather
     # than cutting the ending or pushing subsequent lines later.
     margin = min(round(0.02 * SAMPLE_RATE), max(1, round(available_frames * 0.02)))
+    if reserve_frames > margin and available_frames > reserve_frames and (frames / (available_frames - reserve_frames)) <= 1.25:
+        margin = reserve_frames
     tempo = frames / max(1, available_frames - margin)
     if max_tempo is not None:
         tempo = min(max_tempo, tempo)
@@ -154,13 +185,17 @@ def _fit(prepared, digest, available_frames, directory, ffmpeg, max_tempo):
 
 
 def build_synced_track(segments, total_duration, out_path, ffmpeg, cache_dir,
-                       progress_cb=None, max_tempo=MAX_SYNC_TEMPO):
+                       progress_cb=None, max_tempo=MAX_SYNC_TEMPO,
+                       min_tempo=None, breath_ms=0):
     """segments: (start, end, path), in table order. No cue may drift or lose words."""
     notify = progress_cb or (lambda message: None)
     if not math.isfinite(total_duration) or total_duration <= 0:
         raise SubtitleSyncError("Invalid video duration.")
     if max_tempo is not None and (not math.isfinite(max_tempo) or max_tempo < 1):
         raise SubtitleSyncError("Invalid subtitle synchronization speed limit.")
+    if min_tempo is not None and (not math.isfinite(min_tempo) or not 0.5 <= min_tempo <= 1.0):
+        raise SubtitleSyncError("Minimum synchronization tempo must be between 0.5x and 1.0x.")
+    breath_frames = round(max(0, int(breath_ms or 0)) * SAMPLE_RATE / 1000)
     output_path = Path(out_path).resolve()
     if output_path.suffix.lower() != ".wav":
         raise SubtitleSyncError("Build the dubbed track as a WAV file.")
@@ -178,11 +213,13 @@ def build_synced_track(segments, total_duration, out_path, ffmpeg, cache_dir,
     windows = []
     for position, (start, end, source, row) in enumerate(cues):
         next_start = cues[position + 1][0] if position + 1 < len(cues) else total_frames
-        end = min(end, next_start, total_frames)
-        if end <= start:
+        bounded_end = min(end, next_start, total_frames)
+        if bounded_end <= start:
             issues[row] = "Subtitle has no available time (duplicate start, overlap, or beyond video end)."
         else:
-            windows.append((start, end, source, row))
+            gap_after = max(0, next_start - bounded_end)
+            reserve = max(0, breath_frames - gap_after) if position + 1 < len(cues) else 0
+            windows.append((start, bounded_end, source, row, reserve))
     if issues:
         raise SubtitleSyncError(_issue_message("Subtitle timing needs correction: ", issues), issues)
     if not windows:
@@ -190,7 +227,7 @@ def build_synced_track(segments, total_duration, out_path, ffmpeg, cache_dir,
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    digests = {source: _fingerprint(source) for _, _, source, _ in windows}
+    digests = {source: _fingerprint(source) for _, _, source, _, _ in windows}
     sources = {digest: source for source, digest in digests.items()}
     prepared = {}
     with ThreadPoolExecutor(max_workers=min(PREPARE_WORKERS, len(sources))) as pool:
@@ -201,7 +238,7 @@ def build_synced_track(segments, total_duration, out_path, ffmpeg, cache_dir,
             try:
                 prepared[digest] = future.result()
             except SubtitleSyncError as exc:
-                for _, _, source, row in windows:
+                for _, _, source, row, _ in windows:
                     if digests[source] == digest:
                         issues[row] = str(exc)
     if issues:
@@ -210,11 +247,11 @@ def build_synced_track(segments, total_duration, out_path, ffmpeg, cache_dir,
     # Fit independent cues concurrently, reusing repeated audio/window pairs.
     fits = {}
     groups = {}
-    for start, end, source, row in windows:
-        groups.setdefault((digests[source], end - start), []).append(row)
+    for start, end, source, row, reserve in windows:
+        groups.setdefault((digests[source], end - start, reserve), []).append(row)
     with ThreadPoolExecutor(max_workers=min(PREPARE_WORKERS, len(groups))) as pool:
-        futures = {pool.submit(_fit, prepared[digest], digest, frames, directory, ffmpeg, max_tempo): (digest, frames)
-                   for digest, frames in groups}
+        futures = {pool.submit(_fit, prepared[digest], digest, frames, directory, ffmpeg, max_tempo, min_tempo, reserve): (digest, frames, reserve)
+                   for digest, frames, reserve in groups}
         for future in as_completed(futures):
             key = futures[future]
             try:
@@ -232,8 +269,8 @@ def build_synced_track(segments, total_duration, out_path, ffmpeg, cache_dir,
             output.setsampwidth(2)
             output.setframerate(SAMPLE_RATE)
             cursor = 0
-            for start, end, source, row in windows:
-                adjusted, tempo = fits[digests[source], end - start]
+            for start, end, source, row, reserve in windows:
+                adjusted, tempo = fits[digests[source], end - start, reserve]
                 append_silence(output, start - cursor)
                 cursor = start + append_pcm(output, adjusted)
                 if cursor > end:

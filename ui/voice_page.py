@@ -363,7 +363,10 @@ class VoicePage(QWidget):
         if sample_ok:
             ready, message = voice_clone_engine.availability(profile)
             self.my_voice_status.setText(
-                ("🟢 Seed-VC Quality installed" if profile.get("provider") == "seed-vc"
+                ("🟢 VoxPocket · Fine-tuned" if profile.get("provider") == "voxpocket" and profile.get("voxpocket_checkpoint")
+                 else "🟢 VoxPocket installed (experimental)" if profile.get("provider") == "voxpocket"
+                 else "🟢 Seed-VC · Fine-tuned" if profile.get("provider") == "seed-vc" and profile.get("seed_checkpoint")
+                 else "🟢 Seed-VC installed" if profile.get("provider") == "seed-vc"
                  else "🟢 OpenVoice V2 installed") if ready else "🟡 Voice model setup required"
             )
             self.my_voice_status.setToolTip(message)
@@ -530,7 +533,8 @@ class VoicePage(QWidget):
             "edge-tts":         "Microsoft Edge",
             "kiri-clone":       f"Kiri Cloned Voice ({result.voice})",
             "openvoice-clone":  f"OpenVoice V2 Reference Voice  ({result.voice})",
-            "seed-vc-clone":    f"Seed-VC Quality Reference Voice ({result.voice})",
+            "seed-vc-clone":    f"Seed-VC Reference Voice ({result.voice})",
+            "voxpocket-clone":  f"VoxPocket Khmer (experimental) ({result.voice})",
             "paced":            f"Smart Pacing ({self._pacing_mode_key()})",
             "story":            "Story (អានតាមសាច់រឿង)",
             "kiri-tts":         "Kiri TTS (Khmer AI)",

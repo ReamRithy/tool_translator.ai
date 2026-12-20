@@ -12,9 +12,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 import requests
+from edge_tts.exceptions import ConnectionClosedBeforeAudio, IncompleteAudio, NoAudioReceived
 
 from modules.speech_retry import VoiceRetryPolicy, retry_after_seconds
 from modules.text_to_speech import TextToSpeech, SpeechServiceUnavailable, EdgeSpeechUnavailable
+from modules.voice_catalog import DEFAULT_VOICE
 from modules.voice_batch import generate_voice_batch
 
 
@@ -57,6 +59,58 @@ class VoiceRecoveryTests(unittest.TestCase):
         resumed = self.batch(texts)
         self.assertEqual(resumed.reused, 75)
         self.assertFalse(self.counts)
+
+    def test_real_edge_batch_uses_three_requests_instead_of_nested_provider_retries(self):
+        tts = TextToSpeech(engine="edge-tts")
+        for error_type in (ConnectionClosedBeforeAudio, IncompleteAudio, NoAudioReceived):
+            calls, progress = [], []
+
+            def communicate(text, voice, **kwargs):
+                calls.append((text, voice, kwargs))
+
+                async def save(path):
+                    Path(path).write_bytes(b"partial response")
+                    raise error_type("interrupted speech")
+
+                return SimpleNamespace(save=save)
+
+            with self.subTest(error=error_type.__name__), \
+                    patch("modules.edge_speech.edge_tts.Communicate", side_effect=communicate):
+                result = generate_voice_batch(
+                    ["សួស្តី"], tts, DEFAULT_VOICE, max_workers=1,
+                    retry_policy=self.policy, progress_cb=progress.append,
+                    cache_dir=self.root / error_type.__name__,
+                )
+                self.assertEqual(len(calls), self.policy.max_attempts)
+                self.assertEqual(result.attempts, {0: self.policy.max_attempts})
+                self.assertEqual(set(result.errors), {0})
+                self.assertFalse(any("Speech retry (" in msg for msg in progress))
+                self.assertTrue(all(call[2]["max_retries"] == 0 for call in calls))
+                self.assertFalse(list((self.root / error_type.__name__).glob("*.mp3")))
+
+    def test_edge_connection_failure_releases_worker_for_other_lines_before_recovery(self):
+        calls, progress = [], []
+
+        def communicate(text, voice, **kwargs):
+            calls.append(text)
+
+            async def save(path):
+                if len(calls) == 1:
+                    raise ConnectionClosedBeforeAudio("closed before audio")
+                Path(path).write_bytes(b"ID3" + text.encode() + b"\0" * 1024)
+
+            return SimpleNamespace(save=save)
+
+        with patch("modules.edge_speech.edge_tts.Communicate", side_effect=communicate):
+            result = generate_voice_batch(
+                ["a longer passage", "short"], TextToSpeech(engine="edge-tts"), DEFAULT_VOICE,
+                max_workers=1, retry_policy=self.policy, cache_dir=self.root,
+                progress_cb=progress.append,
+            )
+        self.assertFalse(result.errors)
+        self.assertEqual(calls, ["a longer passage", "short", "a longer passage"])
+        self.assertEqual(result.recovered, 1)
+        self.assertTrue(any("Retrying missing speech (2/3)" in msg for msg in progress))
 
     def test_429_waits_for_retry_after_then_resumes_remaining_rows(self):
         times, delays = {"now": 0}, []
@@ -179,6 +233,52 @@ class VoiceRecoveryTests(unittest.TestCase):
         self.assertNotIn(self.tts.api_key, report_text)
         self.assertNotIn("private script", report_text)
         self.assertEqual(report["errors"]["1"], "Invalid [redacted]")
+
+    def test_intermittent_connection_drops_never_stall_or_defer_remaining_lines(self):
+        texts = [f"subtitle {index:02d}" for index in range(60)]
+
+        def generate(text, *args, **kwargs):
+            with self.lock:
+                self.counts[text] += 1
+                attempt = self.counts[text]
+            # Fail 1st attempt on every 2nd line; successes are interleaved so outage is non-consecutive.
+            if int(text[-2:]) % 2 == 0 and attempt == 1:
+                raise EdgeSpeechUnavailable("Microsoft closed the connection", failure_kind="connection")
+            self.success(text, *args, **kwargs)
+
+        self.tts.generate = generate
+        with patch("modules.voice_batch.sleep") as sleep:
+            result = self.batch(texts, max_workers=8)
+        self.assertFalse(result.errors)
+        self.assertFalse(result.deferred)
+        self.assertEqual(result.recovered, 30)
+        self.assertEqual(sum(bool(p) for p in result.audio_paths), 60)
+        sleep.assert_not_called()
+
+    def test_sustained_interrupted_burst_backs_off_instead_of_deferring_remaining_lines(self):
+        texts = [f"subtitle {index:03d}" for index in range(125)]
+        calls = 0
+
+        def generate(text, *args, **kwargs):
+            nonlocal calls
+            with self.lock:
+                calls += 1
+                seq = calls
+            # Simulate 20 consecutive WebSocket drops (lines 21..40) mid-batch, then recovery.
+            if 20 < seq <= 40:
+                raise EdgeSpeechUnavailable(
+                    "Microsoft closed the connection before complete speech arrived.",
+                    failure_kind="connection", interrupted=True,
+                )
+            self.success(text, *args, **kwargs)
+
+        self.tts.generate = generate
+        with patch("modules.voice_batch.sleep") as sleep:
+            result = generate_voice_batch(texts, self.tts, "female", cache_dir=self.root, max_workers=8)
+        self.assertFalse(result.errors)
+        self.assertFalse(result.deferred)
+        self.assertEqual(sum(bool(p) for p in result.audio_paths), 125)
+        self.assertTrue(sleep.called)
 
 
 class SpeechProviderRecoveryTests(unittest.TestCase):

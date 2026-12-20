@@ -186,6 +186,17 @@ def prepare_reference_cached(src_path, dst_path, *, cache_dir=None) -> PreparedS
     return PreparedSample(str(dst_path), prepared.duration_sec, prepared.audible_sec, prepared.warnings)
 
 
+def _source_sample_rate(src_path, default: int = SAMPLE_RATE) -> int:
+    try:
+        with wave.open(str(src_path), "rb") as wav:
+            sr = int(wav.getframerate())
+            if sr >= 16000:
+                return sr
+    except (OSError, wave.Error):
+        pass
+    return default
+
+
 def export_clone(src_path, out_path, speed=1.0, pitch_semitones=0.0):
     """Encode the requested format and preserve duration when changing pitch."""
     if not math.isfinite(speed) or not 0.5 <= speed <= 2.0:
@@ -203,9 +214,10 @@ def export_clone(src_path, out_path, speed=1.0, pitch_semitones=0.0):
                     return str(out_path)
         except (OSError, wave.Error):
             pass
+    target_sr = _source_sample_rate(src_path, SAMPLE_RATE)
     factor = 2 ** (pitch_semitones / 12)
     tempo = speed / factor
-    filters = [f"aresample={SAMPLE_RATE}", f"asetrate={SAMPLE_RATE}*{factor:.8f}", f"aresample={SAMPLE_RATE}"]
+    filters = [f"aresample={target_sr}", f"asetrate={target_sr}*{factor:.8f}", f"aresample={target_sr}"]
     while tempo < 0.5:
         filters.append("atempo=0.5")
         tempo /= 0.5

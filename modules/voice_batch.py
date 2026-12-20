@@ -1,5 +1,6 @@
 """Fast parallel subtitle voice batcher with atomic file caching."""
 
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -10,9 +11,10 @@ from pathlib import Path
 import tempfile
 import threading
 from time import monotonic, sleep
+from typing import Optional
 import weakref
 
-from modules.speech_retry import VoiceRetryPolicy
+from modules.speech_retry import VoiceRetryPolicy, speech_request_budget
 from modules.voice_catalog import profile_cache_identity
 from modules.text_to_speech import (
     AUDIO_DIR,
@@ -26,7 +28,8 @@ CACHE_DIR = Path(AUDIO_DIR) / "subtitle_cache"
 CACHE_VERSION = 3
 MAX_WORKERS = 8
 DEFAULT_WORKERS = 8
-INITIAL_EDGE_WORKERS = 8
+INITIAL_EDGE_WORKERS = 4
+REAL_EDGE_MAX_WORKERS = 4
 KIRI_WORKERS = 2
 
 _cache_locks = weakref.WeakValueDictionary()
@@ -54,6 +57,7 @@ class VoiceBatchResult:
     report_path: str = ""
     voices: list = field(default_factory=list)
     speakers: list = field(default_factory=list)
+    speeds: list = field(default_factory=list)
 
 
 def _usable_audio(path) -> bool:
@@ -84,7 +88,7 @@ def _cache_key(text, voice_label, speed, pitch, engine, mode, api_key, rejected_
         az_key, az_region = credentials()
         key_hash = hashlib.sha256(f"{az_region}:{az_key}".encode("utf-8")).hexdigest()[:12]
     identity = profile_cache_identity(voice_label)
-    ext = ".wav" if engine in {"khmer-vits", "azure-tts", "openvoice-clone", "seed-vc-clone"} else ".mp3"
+    ext = ".wav" if engine in {"khmer-vits", "azure-tts", "openvoice-clone", "seed-vc-clone", "voxpocket-clone"} else ".mp3"
     payload = "|".join([
         f"v{CACHE_VERSION}", text, voice_label,
         f"{float(speed):.3f}", f"{float(pitch):.2f}",
@@ -96,7 +100,8 @@ def _cache_key(text, voice_label, speed, pitch, engine, mode, api_key, rejected_
     return f"{digest}{ext}", ext
 
 
-def _write_single_clip(tts, text, voice_label, speed, pitch, path: Path, ext: str, force: bool, notify) -> bool:
+def _write_single_clip(tts, text, voice_label, speed, pitch, path: Path, ext: str, force: bool, notify,
+                       request_concurrency=1, base_cache_path: Optional[Path] = None) -> bool:
     lock = _cache_lock(path)
     with lock:
         if not force and _usable_audio(path):
@@ -105,10 +110,19 @@ def _write_single_clip(tts, text, voice_label, speed, pitch, path: Path, ext: st
         os.close(temp_fd)
         temp_path = Path(temp_name)
         try:
-            if isinstance(tts, TextToSpeech):
-                tts.generate(text, voice_label, speed, pitch, str(temp_path), notify, measure_duration=False)
-            else:
-                tts.generate(text, voice_label, speed, pitch, str(temp_path), notify)
+            if (not force and base_cache_path is not None and base_cache_path != path
+                    and abs(float(speed) - 1.0) > 1e-4 and _usable_audio(base_cache_path)):
+                from modules.voice_cloning import export_clone
+                notify("Applying voice speed from cached audio…")
+                export_clone(base_cache_path, temp_path, speed=float(speed), pitch_semitones=0.0)
+                if _usable_audio(temp_path):
+                    temp_path.replace(path)
+                    return True
+            with speech_request_budget(max_attempts=1, max_concurrency=request_concurrency):
+                if isinstance(tts, TextToSpeech):
+                    tts.generate(text, voice_label, speed, pitch, str(temp_path), notify, measure_duration=False)
+                else:
+                    tts.generate(text, voice_label, speed, pitch, str(temp_path), notify)
             if not _usable_audio(temp_path):
                 raise SpeechServiceUnavailable("The speech service returned an incomplete audio file.", failure_kind="no_audio")
             temp_path.replace(path)
@@ -134,6 +148,7 @@ def generate_voice_batch(
     max_workers=None,
     retry_policy=None,
     voice_labels=None,
+    speeds=None,
 ):
     """Synthesize unique subtitle lines concurrently and cache completed clips immediately."""
     notify = progress_cb or (lambda _msg: None)
@@ -144,55 +159,82 @@ def generate_voice_batch(
     labels = list(voice_labels) if voice_labels is not None else [voice_label] * len(texts)
     if len(labels) != len(texts):
         raise TextToSpeechError("Each subtitle must have exactly one assigned voice.")
+    if speeds is not None:
+        speed_list = [float(s) for s in speeds]
+        if len(speed_list) != len(texts):
+            raise TextToSpeechError("Each subtitle must have a valid voice speed.")
+    else:
+        speed_list = [float(speed)] * len(texts)
     result.voices = labels
+    result.speeds = speed_list
 
     if not getattr(tts, "api_key", "") and getattr(tts, "engine", "") in {"kiri-tts", "kiri-clone"}:
         from modules.text_to_speech import _load_kiri_key_from_db
         tts.api_key = _load_kiri_key_from_db() or os.environ.get("KIRI_API_KEY", "")
 
+    custom_policy = retry_policy is not None
     policy = retry_policy or VoiceRetryPolicy()
+    interrupted_max_attempts = policy.max_attempts if custom_policy else max(policy.max_attempts, 6)
     try:
         worker_cap = int(max_workers) if max_workers is not None else DEFAULT_WORKERS
     except (TypeError, ValueError):
         worker_cap = DEFAULT_WORKERS
     worker_cap = max(1, min(MAX_WORKERS, worker_cap))
 
-    groups: dict[tuple[str, str], tuple[Path, str, list[int]]] = {}
+    _POST_TEMPO_ENGINES = {
+        "voxpocket-clone", "seed-vc-clone", "openvoice-clone",
+        "khmer-vits", "kiri-tts", "kiri-clone", "mms-tts", "khmer-tts",
+    }
+    groups: dict[tuple[str, str, float], tuple[Path, str, list[int], Optional[Path]]] = {}
     for idx, text in enumerate(texts):
         if not text:
             continue
         label = labels[idx]
+        row_speed = speed_list[idx]
         eff_engine = tts.effective_engine(label) if isinstance(tts, TextToSpeech) else getattr(tts, "engine", "edge-tts")
         filename, ext = _cache_key(
-            text, label, speed, pitch, eff_engine,
+            text, label, row_speed, pitch, eff_engine,
             getattr(tts, "engine", eff_engine),
             getattr(tts, "api_key", ""),
             getattr(tts, "_kiri_rejected_key", None),
         )
         cache_path = directory / filename
-        key = (text, label)
+        base_path: Optional[Path] = None
+        if abs(row_speed - 1.0) > 1e-4 and eff_engine in _POST_TEMPO_ENGINES:
+            base_name, _ = _cache_key(
+                text, label, 1.0, pitch, eff_engine,
+                getattr(tts, "engine", eff_engine),
+                getattr(tts, "api_key", ""),
+                getattr(tts, "_kiri_rejected_key", None),
+            )
+            base_path = directory / base_name
+        key = (text, label, round(row_speed, 3))
         if key not in groups:
-            groups[key] = (cache_path, ext, [idx])
+            groups[key] = (cache_path, ext, [idx], base_path)
         else:
             groups[key][2].append(idx)
 
     pending = []
-    for (text, label), (cache_path, ext, indices) in groups.items():
+    for (text, label, row_speed), (cache_path, ext, indices, base_path) in groups.items():
         if not force and _usable_audio(cache_path):
             path_str = str(cache_path)
             for idx in indices:
                 result.audio_paths[idx] = path_str
             result.reused += len(indices)
         else:
-            pending.append((text, label, cache_path, ext, indices))
+            pending.append((text, label, cache_path, ext, indices, row_speed, base_path))
 
     if pending:
         pending.sort(key=lambda item: -len(item[0]))
-        engines = {tts.effective_engine(label) if isinstance(tts, TextToSpeech) else getattr(tts, "engine", "edge-tts") for _, label, _, _, _ in pending}
+        engines = {tts.effective_engine(label) if isinstance(tts, TextToSpeech) else getattr(tts, "engine", "edge-tts") for _, label, _, _, _, _, _ in pending}
 
         def _service_limit() -> int:
-            if "seed-vc-clone" in engines:
+            if "voxpocket-clone" in engines:
                 return 1
+            if "seed-vc-clone" in engines:
+                # Two producers overlap Khmer base speech with the single
+                # serialized converter; no concurrent model inference occurs.
+                return min(worker_cap, 2)
             if "openvoice-clone" in engines:
                 return min(worker_cap, 2)
             if engines == {"khmer-vits"}:
@@ -204,28 +246,41 @@ def generate_voice_batch(
                 kiri_active = False
             if getattr(tts, "engine", "") == "kiri-clone":
                 kiri_active = True
-            return min(KIRI_WORKERS, worker_cap) if kiri_active else worker_cap
+            if kiri_active:
+                return min(KIRI_WORKERS, worker_cap)
+            if isinstance(tts, TextToSpeech) and "edge-tts" in engines:
+                return min(REAL_EDGE_MAX_WORKERS, worker_cap)
+            return worker_cap
 
         is_vits = engines == {"khmer-vits"}
         is_kiri = bool(engines & {"kiri-tts", "kiri-clone"}) and _service_limit() < worker_cap
         limit = (
             min(_service_limit(), len(pending))
             if (is_vits or is_kiri)
-            else min(_service_limit(), 4, len(pending))
+            else min(_service_limit(), INITIAL_EDGE_WORKERS, len(pending))
         )
         max_pool = min(worker_cap, len(pending))
-        notify(f"Voice cache: {result.reused}/{len(texts)} ready; generating {len(pending)} unique lines ({max_pool} max workers)…")
+        if engines & {"seed-vc-clone", "voxpocket-clone"}:
+            max_pool = min(max_pool, _service_limit())
+        detail = " (one converter, overlapping base speech)" if "seed-vc-clone" in engines else ""
+        notify(f"Voice cache: {result.reused}/{len(texts)} ready; generating {len(pending)} unique lines ({max_pool} max workers){detail}…")
 
         attempts_by_path: dict[str, int] = {}
         active_sessions = []
         session_lock = threading.Lock()
         cooldown_until = 0.0
         consecutive_outages = 0
+        consecutive_interrupted = 0
+        no_audio_attempt1_streak = 0
+        no_audio_retry_keys: set[str] = set()
         probe_failures = 0
         throttled = False
-        successes = 0
+        adaptive_limit = limit
+        healthy_streak = 0
+        recovering = False
         outage_reason: Optional[str] = None
         last_errors: dict[str, str] = {}
+        last_submit_at = 0.0
 
         def _init_worker():
             if is_kiri and isinstance(tts, TextToSpeech):
@@ -242,35 +297,65 @@ def generate_voice_batch(
             completed = result.reused
 
             def _submit():
+                nonlocal last_submit_at
                 if not queue or outage_reason is not None:
                     return False
                 wait_sec = cooldown_until - monotonic()
                 if wait_sec > 0:
-                    sleep(wait_sec)
+                    return False
+                if not custom_policy and isinstance(tts, TextToSpeech) and "edge-tts" in engines and len(active) > 0:
+                    since_last = monotonic() - last_submit_at
+                    if since_last < 0.18:
+                        sleep(0.18 - since_last)
                 item = queue.pop(0)
-                text, label, cache_path, ext, _ = item
+                text, label, cache_path, ext, _, row_speed, base_path = item
                 attempts_by_path[str(cache_path)] = attempts_by_path.get(str(cache_path), 0) + 1
+                attempt_no = attempts_by_path[str(cache_path)]
+                if attempt_no > 1:
+                    limit_attempts = (
+                        interrupted_max_attempts
+                        if last_errors.get(f"interrupted:{cache_path}")
+                        else policy.max_attempts
+                    )
+                    notify(f"Line {item[4][0] + 1}: Retrying missing speech ({attempt_no}/{limit_attempts})…")
+                last_submit_at = monotonic()
                 fut = pool.submit(
-                    _write_single_clip, tts, text, label, speed, pitch, cache_path, ext, force,
+                    _write_single_clip, tts, text, label, row_speed, pitch, cache_path, ext, force,
                     lambda msg, line_no=item[4][0] + 1: notify(f"Line {line_no}: {msg}"),
+                    max(1, worker_cap // max_pool), base_path,
                 )
                 active[fut] = item
                 return True
 
-            while len(active) < limit and _submit():
-                pass
-
-            while active:
+            while active or (queue and outage_reason is None):
+                while len(active) < limit and _submit():
+                    pass
+                if not active:
+                    # Drain completed work before waiting; a cooldown must not
+                    # delay saving successful clips or hide another failure.
+                    wait_sec = cooldown_until - monotonic()
+                    if wait_sec > 0:
+                        sleep(wait_sec)
+                    continue
                 done, _ = wait(active.keys(), return_when=FIRST_COMPLETED)
                 for fut in done:
                     item = active.pop(fut)
-                    text, label, cache_path, ext, indices = item
+                    text, label, cache_path, ext, indices, row_speed, base_path = item
                     key_str = str(cache_path)
                     try:
                         wrote = fut.result()
                         consecutive_outages = 0
+                        consecutive_interrupted = 0
+                        no_audio_attempt1_streak = 0
+                        no_audio_retry_keys.clear()
                         probe_failures = 0
-                        successes += 1
+                        healthy_streak += 1
+                        growth_interval = max(4, adaptive_limit * 2) if recovering else 2
+                        if not throttled and healthy_streak >= growth_interval:
+                            adaptive_limit = min(_service_limit(), adaptive_limit + (1 if recovering else 2))
+                            healthy_streak = 0
+                            if adaptive_limit >= _service_limit():
+                                recovering = False
                         path_str = str(cache_path)
                         for idx in indices:
                             result.audio_paths[idx] = path_str
@@ -285,8 +370,12 @@ def generate_voice_batch(
                         message = str(exc)
                         last_errors[key_str] = message
                         kind = getattr(exc, "failure_kind", "")
+                        interrupted_err = bool(getattr(exc, "interrupted", False))
+                        if interrupted_err:
+                            last_errors[f"interrupted:{key_str}"] = "1"
                         retryable = isinstance(exc, SpeechServiceUnavailable) and getattr(exc, "retryable", True)
                         attempt_no = attempts_by_path[key_str]
+                        max_line_attempts = interrupted_max_attempts if interrupted_err else policy.max_attempts
                         delay = policy.delay(exc, attempt_no) if retryable else 0.0
 
                         if kind in {"auth", "quota"} or not retryable:
@@ -297,10 +386,66 @@ def generate_voice_batch(
                             last_errors[key_str] = wait_msg
                             message = wait_msg
                             outage_reason = wait_msg
-                        elif attempt_no < policy.max_attempts and isinstance(exc, SpeechServiceUnavailable):
-                            if kind != "no_audio":
+                        elif attempt_no < max_line_attempts and isinstance(exc, SpeechServiceUnavailable):
+                            if interrupted_err:
+                                consecutive_interrupted += 1
+                                healthy_streak = 0
+                                if consecutive_interrupted >= max(32, policy.failure_threshold * 8):
+                                    outage_reason = message
+                                    for idx in indices:
+                                        result.errors[idx] = message
+                                        result.attempts[idx] = attempt_no
+                                    continue
+                                if consecutive_interrupted >= 3:
+                                    previous_limit = adaptive_limit
+                                    adaptive_limit = max(2, adaptive_limit - 1)
+                                    backoff = min(6.0, 0.8 * (consecutive_interrupted - 2))
+                                    cooldown_until = max(cooldown_until, monotonic() + backoff)
+                                    if adaptive_limit < previous_limit:
+                                        notify(f"Speech recovery: adjusting to {adaptive_limit} parallel request(s)…")
+                            elif kind == "no_audio":
+                                if policy.connection_delay > 0:
+                                    if attempt_no == 1:
+                                        no_audio_attempt1_streak += 1
+                                        if no_audio_attempt1_streak >= 7:
+                                            adaptive_limit = 1
+                                            recovering = True
+                                            queue.insert(0, item)
+                                            continue
+                                    elif attempt_no >= 2:
+                                        no_audio_retry_keys.add(key_str)
+                                        if len(no_audio_retry_keys) >= 3:
+                                            previous_limit = adaptive_limit
+                                            healthy_streak = 0
+                                            recovering = True
+                                            adaptive_limit = 1
+                                            backoff = min(
+                                                6.0,
+                                                max(1.0, policy.connection_delay * (2 ** min(3, len(no_audio_retry_keys) - 3))),
+                                            )
+                                            cooldown_until = max(cooldown_until, monotonic() + backoff)
+                                            if throttled:
+                                                probe_failures += 1
+                                                if probe_failures >= policy.recovery_probes:
+                                                    outage_reason = message
+                                                    for idx in indices:
+                                                        result.errors[idx] = message
+                                                        result.attempts[idx] = attempt_no
+                                                    continue
+                                            elif len(no_audio_retry_keys) >= policy.failure_threshold:
+                                                throttled = True
+                                            if adaptive_limit < previous_limit:
+                                                notify(f"Speech recovery: reducing to {adaptive_limit} parallel request(s); retrying missing lines…")
+                            else:
+                                previous_limit = adaptive_limit
+                                healthy_streak = 0
                                 consecutive_outages += 1
-                                cooldown_until = max(cooldown_until, monotonic() + delay)
+                                server_wait = getattr(exc, "retry_after", None)
+                                is_rate_limit = kind == "rate_limit"
+                                if is_rate_limit or server_wait or consecutive_outages >= 2:
+                                    recovering = True
+                                    adaptive_limit = 1 if is_rate_limit else max(1, adaptive_limit // 2)
+                                    cooldown_until = max(cooldown_until, monotonic() + delay)
                                 if throttled:
                                     probe_failures += 1
                                     if probe_failures >= policy.recovery_probes:
@@ -311,7 +456,9 @@ def generate_voice_batch(
                                         continue
                                 elif consecutive_outages >= policy.failure_threshold:
                                     throttled = True
-                                    limit = 1
+                                    adaptive_limit = 1
+                                if adaptive_limit < previous_limit:
+                                    notify(f"Speech recovery: reducing to {adaptive_limit} parallel request(s); retrying missing lines…")
                             queue.append(item)
                             continue
 
@@ -324,13 +471,11 @@ def generate_voice_batch(
                 if outage_reason is None:
                     limit = (
                         1 if (throttled or consecutive_outages > 0)
-                        else (_service_limit() if is_vits else min(_service_limit(), 4 + 2 * (successes // 2)))
+                        else min(_service_limit(), adaptive_limit)
                     )
-                    while len(active) < limit and _submit():
-                        pass
 
             if outage_reason is not None:
-                for _, _, cache_path, _, indices in queue:
+                for _, _, cache_path, _, indices, _, _ in queue:
                     for idx in indices:
                         if idx not in result.attempts:
                             result.deferred.add(idx)

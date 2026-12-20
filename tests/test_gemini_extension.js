@@ -62,6 +62,52 @@ test("a textarea is focused at the end so the user can press Enter", () => {
   assert.deepEqual(editor.selection, [editor.value.length, editor.value.length]);
 });
 
+test("the response reader finds matching model JSON without reading or changing the clipboard", () => {
+  const env = fixture();
+  const body = {request_id: "batch-2", translations: [{id: 1, khmer_text: "សួស្តី"}]};
+  const model = {innerText: "Gemini response", closest: () => null,
+    querySelectorAll: () => [{innerText: "```json\n" + JSON.stringify(body) + "\n```"}]};
+  const queried = [];
+  env.document.querySelectorAll = selector => {
+    queried.push(selector);
+    return selector.includes("button") ? [] : [model];
+  };
+  const reply = env.dom.response(env.document, "batch-2");
+  assert.equal(reply.kind, "response");
+  assert.equal(reply.generating, false);
+  assert.deepEqual(JSON.parse(reply.text), body);
+  assert.ok(queried.some(selector => selector.includes("model-response")));
+  assert.equal(env.editor.innerText, "");
+});
+
+test("partial JSON and responses for another batch are ignored", () => {
+  const env = fixture();
+  const model = {innerText: '{"request_id":"batch-2","translations":[', closest: () => null,
+    querySelectorAll: () => []};
+  env.document.querySelectorAll = selector => selector.includes("button") ? [] : [model];
+  assert.equal(env.dom.response(env.document, "batch-2").kind, "waiting");
+  model.innerText = '{"request_id":"batch-1","translations":[]}';
+  assert.equal(env.dom.response(env.document, "batch-2").kind, "waiting");
+});
+
+test("the response reader reports active generation and preserves raw JSON for strict validation", () => {
+  const env = fixture();
+  const raw = '{"request_id":"batch-2","translations":[{"id":1,"id":2}]}';
+  const model = {innerText: raw, closest: () => null, querySelectorAll: () => []};
+  env.document.querySelectorAll = selector => selector.includes("button") ? [env.button] : [model];
+  const reply = env.dom.response(env.document, "batch-2");
+  assert.equal(reply.generating, true);
+  assert.equal(reply.text, raw);
+});
+
+test("matching JSON in a user message is never imported as a model response", () => {
+  const env = fixture();
+  const user = {innerText: '{"request_id":"batch-2","translations":[]}',
+    closest: () => ({}), querySelectorAll: () => []};
+  env.document.querySelectorAll = selector => selector.includes("button") ? [] : [user];
+  assert.equal(env.dom.response(env.document, "batch-2").kind, "waiting");
+});
+
 async function contentFlow({draft = ""} = {}) {
   const env = fixture();
   env.editor.innerText = draft;

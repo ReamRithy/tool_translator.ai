@@ -31,6 +31,7 @@ from modules.text_to_speech import VOICES_DIR, voice_clone_engine
 from modules.voice_cloning import prepare_reference, PROJECT_ROOT
 from modules.kiri_api import create_voice_clone
 from ui.worker import Worker
+from ui.widgets import ScrollablePage
 
 # Optional: sounddevice for microphone recording
 try:
@@ -115,7 +116,7 @@ class VoiceProfileDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 14)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(self._build_left())
+        splitter.addWidget(ScrollablePage(self._build_left()))
         splitter.addWidget(self._build_right())
         splitter.setSizes([420, 340])
         root.addWidget(splitter)
@@ -160,7 +161,8 @@ class VoiceProfileDialog(QDialog):
         self.provider_combo = QComboBox()
         self.provider_combo.addItem("Kiri TTS API", "kiri")
         self.provider_combo.addItem("OpenVoice V2 (local)", "openvoice")
-        self.provider_combo.addItem("Seed-VC Quality (local, slower)", "seed-vc")
+        self.provider_combo.addItem("Seed-VC (local, Fast / Quality)", "seed-vc")
+        self.provider_combo.addItem("VoxPocket Khmer (local, experimental)", "voxpocket")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         provider_row.addWidget(self.provider_combo)
         lay.addLayout(provider_row)
@@ -172,6 +174,13 @@ class VoiceProfileDialog(QDialog):
         self.base_engine_combo.currentIndexChanged.connect(self._on_provider_changed)
         base_row.addWidget(self.base_engine_combo)
         lay.addLayout(base_row)
+        self.reference_text_label = QLabel("Exact words spoken in the voice sample:")
+        self.reference_text_edit = QTextEdit()
+        self.reference_text_edit.setMaximumHeight(62)
+        self.reference_text_edit.setAccessibleName("VoxPocket reference transcript")
+        self.reference_text_edit.setPlaceholderText("Type the exact words in the recording, in its original language.")
+        lay.addWidget(self.reference_text_label)
+        lay.addWidget(self.reference_text_edit)
         self.btn_setup = QPushButton("Set Up Voice Cloning")
         self.btn_setup.setProperty("class", "secondaryBtn")
         self.btn_setup.clicked.connect(self._on_setup_cloning)
@@ -208,7 +217,7 @@ class VoiceProfileDialog(QDialog):
         lay.addWidget(self.notes_input)
 
         # ---- Voice Sample ----
-        sample_box = QGroupBox("🎤 Voice Sample  (8s supported · auto-trim)")
+        sample_box = self.sample_box = QGroupBox("🎤 Voice Sample  (8s supported · auto-trim)")
         sample_lay = QVBoxLayout(sample_box)
 
         self.sample_label = QLabel("No sample selected.")
@@ -315,6 +324,7 @@ class VoiceProfileDialog(QDialog):
         )
         if not path:
             return
+        self.reference_text_edit.clear()
         self._stage_sample(path, copy=True)
 
     def _stage_sample(self, src_path: str, copy: bool = True):
@@ -354,17 +364,28 @@ class VoiceProfileDialog(QDialog):
         self.btn_save_profile.setEnabled(not busy)
         self.btn_setup.setEnabled(not busy)
         for widget in (self.provider_combo, self.base_engine_combo, self.name_input, self.gender_combo,
-                       self.notes_input, self.profile_list):
+                       self.notes_input, self.profile_list, self.reference_text_edit):
             widget.setEnabled(not busy)
-        self.gender_combo.setEnabled(not busy and self.provider_combo.currentData() != "kiri")
-        self.base_engine_combo.setEnabled(not busy and self.provider_combo.currentData() != "kiri")
+        direct = self.provider_combo.currentData() in ("kiri", "voxpocket")
+        self.gender_combo.setEnabled(not busy and not direct)
+        self.base_engine_combo.setEnabled(not busy and not direct)
 
     def _on_provider_changed(self):
         is_kiri = self.provider_combo.currentData() == "kiri"
+        is_voxpocket = self.provider_combo.currentData() == "voxpocket"
+        self.reference_text_label.setVisible(is_voxpocket)
+        self.reference_text_edit.setVisible(is_voxpocket)
         if is_kiri:
             self.provider_guide.setText(self._kiri_guide)
+        elif is_voxpocket:
+            self.provider_guide.setText(
+                "VoxPocket Khmer is an experimental local voice-cloning model.\n"
+                "Upload or record 6–9 seconds of one clear speaker and type exactly what is spoken.\n"
+                "It reads Khmer directly; the Khmer reading and gender controls are not used.\n"
+                "Set Up downloads the model into a separate runtime. Generation can be slow on CPU."
+            )
         else:
-            engine = "Seed-VC Quality" if self.provider_combo.currentData() == "seed-vc" else "OpenVoice V2"
+            engine = "Seed-VC" if self.provider_combo.currentData() == "seed-vc" else "OpenVoice V2"
             privacy = ("Text and recording stay on your computer. Khmer reading is generated locally."
                        if self.base_engine_combo.currentData() == "khmer-vits" else
                        "The recording stays on your computer. Edge receives the text for Khmer pronunciation.")
@@ -376,8 +397,13 @@ class VoiceProfileDialog(QDialog):
         self.btn_setup.setVisible(not is_kiri)
         if not is_kiri:
             self.btn_setup.setToolTip(voice_clone_engine.availability({"provider": self.provider_combo.currentData()})[1])
-        self.gender_combo.setEnabled(not is_kiri)
-        self.base_engine_combo.setEnabled(not is_kiri)
+        self.gender_combo.setEnabled(not is_kiri and not is_voxpocket)
+        self.base_engine_combo.setEnabled(not is_kiri and not is_voxpocket)
+        self.btn_record.setText("🎙 Record (8 s)" if is_voxpocket else "🎙 Record (15 s)")
+        self.sample_box.setTitle("🎤 Voice Sample (6–9 s + exact transcript)" if is_voxpocket
+                                else "🎤 Voice Sample (8s supported · auto-trim)")
+        self.notes_input.setPlaceholderText("e.g. Recorded in a quiet room, 8 s sample…" if is_voxpocket
+                                            else "e.g. Recorded in a quiet room, 30 s sample…")
         self.btn_save_profile.setText("Clone with Kiri & Save Profile" if is_kiri else "Save Local Profile")
 
     def _on_setup_cloning(self):
@@ -394,7 +420,7 @@ class VoiceProfileDialog(QDialog):
 
     @staticmethod
     def _run_setup(provider="openvoice", progress_cb=None):
-        script = "setup_seed_voice.py" if provider == "seed-vc" else "setup_voice_cloning.py"
+        script = {"seed-vc": "setup_seed_voice.py", "voxpocket": "setup_voxpocket.py"}.get(provider, "setup_voice_cloning.py")
         process = subprocess.Popen(
             [sys.executable, "-u", str(PROJECT_ROOT / "scripts" / script)],
             cwd=str(PROJECT_ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -442,7 +468,8 @@ class VoiceProfileDialog(QDialog):
             return
 
         out_path = os.path.join(VOICES_DIR, f"recorded_{uuid.uuid4().hex[:8]}.wav")
-        self._record_thread = _RecordThread(out_path, duration=15)
+        self._record_duration = 8 if self.provider_combo.currentData() == "voxpocket" else 15
+        self._record_thread = _RecordThread(out_path, duration=self._record_duration)
         self._record_thread.finished.connect(self._on_record_done)
         self._record_thread.error.connect(self._on_record_error)
         self._record_thread.start()
@@ -451,7 +478,8 @@ class VoiceProfileDialog(QDialog):
         self.btn_stop_record.setVisible(True)
         self.record_progress.setVisible(True)
         self.record_progress.setValue(0)
-        self._set_status("🔴 Recording … speak now (15 s max)")
+        self.record_progress.setMaximum(self._record_duration * 10)
+        self._set_status(f"🔴 Recording … speak now ({self._record_duration} s max)")
 
         # Animate the progress bar with a QTimer
         from PyQt6.QtCore import QTimer
@@ -464,7 +492,7 @@ class VoiceProfileDialog(QDialog):
     def _on_record_tick(self):
         self._rec_ticks += 1
         self.record_progress.setValue(self._rec_ticks)
-        if self._rec_ticks >= 150:
+        if self._rec_ticks >= self._record_duration * 10:
             self._rec_timer.stop()
 
     def _on_stop_record(self):
@@ -479,6 +507,7 @@ class VoiceProfileDialog(QDialog):
             self._rec_timer.stop()
         self.btn_stop_record.setVisible(False)
         self.record_progress.setVisible(False)
+        self.reference_text_edit.clear()
         self._stage_sample(wav_path, copy=False)
 
     def _on_record_error(self, error):
@@ -507,6 +536,14 @@ class VoiceProfileDialog(QDialog):
         if not reuse_id and (not self._sample_path or not os.path.exists(self._sample_path)):
             self._set_status("Please upload or record a voice sample first.", error=True)
             return
+        reference_text = self.reference_text_edit.toPlainText().strip()
+        if provider == "voxpocket":
+            from modules.voxpocket import validate_reference, VoxPocketError
+            try:
+                validate_reference(self._sample_path, reference_text)
+            except VoxPocketError as exc:
+                self._set_status(str(exc), error=True)
+                return
 
         profile = dict(
             name        = name,
@@ -518,6 +555,12 @@ class VoiceProfileDialog(QDialog):
             provider    = provider,
             kiri_voice_id = reuse_id,
             base_engine = self.base_engine_combo.currentData(),
+            reference_text = reference_text if provider == "voxpocket" else "",
+            seed_checkpoint = (loaded.get("seed_checkpoint", "") if provider == "seed-vc"
+                               and loaded.get("sample_path") == self._sample_path else ""),
+            voxpocket_checkpoint = (loaded.get("voxpocket_checkpoint", "") if provider == "voxpocket"
+                                    and loaded.get("sample_path") == self._sample_path
+                                    and loaded.get("reference_text", "") == reference_text else ""),
         )
         if provider == "kiri" and not reuse_id:
             from modules.text_to_speech import KIRI_API_KEY
@@ -578,6 +621,7 @@ class VoiceProfileDialog(QDialog):
         if idx >= 0:
             self.gender_combo.setCurrentIndex(idx)
         self.notes_input.setPlainText(profile.get("notes") or "")
+        self.reference_text_edit.setPlainText(profile.get("reference_text") or "")
         sample = profile.get("sample_path", "")
         self._sample_path = ""
         self.sample_label.setText("No sample selected.")
@@ -585,6 +629,16 @@ class VoiceProfileDialog(QDialog):
             self._sample_path = sample
             self.sample_label.setText(f"Kiri voice: {profile['kiri_voice_id']}")
             self._set_status("Kiri clone ready. Upload a new sample with a new name to create another clone.")
+        elif profile.get("provider") == "voxpocket" and profile.get("voxpocket_checkpoint") and sample and os.path.isfile(sample):
+            self.player.stop()
+            self._sample_path = sample
+            self.sample_label.setText(f"Fine-tuned VoxPocket · {os.path.basename(sample)}")
+            self._set_status("Fine-tuned VoxPocket voice loaded. A different recording or transcript will use the base model.")
+        elif profile.get("seed_checkpoint") and sample and os.path.isfile(sample):
+            self.player.stop()
+            self._sample_path = sample
+            self.sample_label.setText(f"Fine-tuned Seed-VC · {os.path.basename(sample)}")
+            self._set_status("Fine-tuned voice loaded. A different recording will use the base model.")
         elif sample and os.path.exists(sample):
             self._stage_sample(sample)
         else:
@@ -620,7 +674,12 @@ class VoiceProfileDialog(QDialog):
         self.profile_list.clear()
         profiles = db.get_voice_profiles()
         for p in profiles:
-            provider = {"kiri": "Kiri API", "seed-vc": "Seed-VC Quality"}.get(p.get("provider"), "OpenVoice")
+            provider = {"kiri": "Kiri API", "seed-vc": "Seed-VC",
+                        "voxpocket": "VoxPocket (experimental)"}.get(p.get("provider"), "OpenVoice")
+            if p.get("provider") == "voxpocket" and p.get("voxpocket_checkpoint"):
+                provider = "VoxPocket · Fine-tuned"
+            elif p.get("provider") == "seed-vc" and p.get("seed_checkpoint"):
+                provider = "Seed-VC · Fine-tuned"
             label = f"👤 {p['name']}  [{provider}]"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, p["name"])

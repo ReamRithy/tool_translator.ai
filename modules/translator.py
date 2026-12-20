@@ -1,4 +1,4 @@
-﻿"""Fast, aligned Khmer translation with Gemini Flash and an explicit fallback."""
+"""Fast, aligned Khmer translation with Gemini Flash and an explicit fallback."""
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,7 +12,7 @@ import time
 from threading import RLock
 from typing import Optional, Tuple, List, Callable
 
-from modules.khmer_text_normalizer import normalize_proper_nouns
+from modules.khmer_text_normalizer import normalize_subtitle_text
 from modules.offline_translation import (
     is_available as _offline_available, translate_batch as _offline_translate_batch,
     OfflineTranslationError,
@@ -126,6 +126,48 @@ def _normalize_source_lang(code: Optional[str]) -> str:
     return _SOURCE_LANG_MAP.get(code, code)
 
 
+_KHMER_DIGIT_TO_ASCII = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+_SRC_NEGATION_RE = re.compile(
+    r"(?:不|没|沒有|没有|别|不要|并非|从未|绝不|ប្រហែលជាមិន|\b(?:not|never|no|none|neither|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't)\b)",
+    re.IGNORECASE,
+)
+_KHMER_NEGATION_RE = re.compile(r"(?:មិន|អត់|ពុំ|កុំ|ឥត|គ្មាន|ទេ|សោះ|ហាម)")
+
+
+def audit_translation(source: str, khmer: str, glossary: Optional[dict[str, str]] = None) -> list[str]:
+    """Return human-readable quality warnings (numbers, negation, glossary) without mutating text."""
+    warnings: list[str] = []
+    src = (source or "").strip()
+    dst = (khmer or "").strip()
+    if not src or not dst:
+        return warnings
+
+    # 1. Number preservation (ignore minor formatting differences, compare ASCII digit tokens).
+    src_nums = re.findall(r"\d+(?:[.,]\d+)?", src.translate(_KHMER_DIGIT_TO_ASCII))
+    dst_nums = re.findall(r"\d+(?:[.,]\d+)?", dst.translate(_KHMER_DIGIT_TO_ASCII))
+    if src_nums:
+        missing = [n for n in src_nums if n not in dst_nums]
+        if missing:
+            warnings.append("Missing/changed number: " + ", ".join(missing[:3]))
+
+    # 2. Negation preservation (source has strong negation, Khmer lacks negation words).
+    if _SRC_NEGATION_RE.search(src) and not _KHMER_NEGATION_RE.search(dst):
+        warnings.append("Check negation polarity")
+
+    # 3. Video glossary consistency check.
+    if glossary:
+        lower_src = src.lower()
+        for term, target in glossary.items():
+            if not term or not target:
+                continue
+            matched = (term in src) if not term.isascii() else bool(
+                re.search(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", lower_src, re.IGNORECASE)
+            )
+            if matched and target not in dst:
+                warnings.append(f"Glossary '{term}' → '{target}'")
+    return warnings
+
+
 def _is_valid_translation(source: str, result: str) -> bool:
     if not isinstance(result, str) or not result.strip():
         return False
@@ -153,15 +195,44 @@ def _get_gemini_client(api_key: str):
     ))
 
 
-def _gemini_translate_batch(texts: List[str], source_lang: str, api_key: str) -> List[str]:
+def _gemini_translate_batch(
+    texts: List[str],
+    source_lang: str,
+    api_key: str,
+    *,
+    glossary: Optional[dict[str, str]] = None,
+    prev_context: Optional[List[str]] = None,
+    next_context: Optional[List[str]] = None,
+) -> List[str]:
     client = _get_gemini_client(api_key)
     if client is None:
         raise RuntimeError("Install google-genai and set a Gemini API key in Settings.")
-    prompt = (
-        f"Translate from {source_lang} into Khmer. Detect the source if auto.\n"
-        "Return a translations array of {id, text} objects, one per input.\n"
-        + json.dumps([{"id": i, "text": text} for i, text in enumerate(texts)], ensure_ascii=False)
-    )
+    payload_obj: dict = {"items": [{"id": i, "text": text} for i, text in enumerate(texts)]}
+    extra_instructions = []
+    if glossary:
+        payload_obj["glossary"] = glossary
+        extra_instructions.append("Follow the supplied glossary consistently whenever a term appears.")
+    if prev_context:
+        payload_obj["previous_context"] = [c for c in prev_context if c]
+    if next_context:
+        payload_obj["next_context"] = [c for c in next_context if c]
+    if prev_context or next_context:
+        extra_instructions.append(
+            "Use previous_context and next_context ONLY to resolve pronouns/continuity; translate ONLY 'items'."
+        )
+    instruction_tail = (" " + " ".join(extra_instructions)) if extra_instructions else ""
+    if glossary or prev_context or next_context:
+        prompt = (
+            f"Translate 'items' from {source_lang} into Khmer. Detect the source if auto.{instruction_tail}\n"
+            "Return a translations array of {id, text} objects, one per item in 'items'.\n"
+            + json.dumps(payload_obj, ensure_ascii=False)
+        )
+    else:
+        prompt = (
+            f"Translate from {source_lang} into Khmer. Detect the source if auto.\n"
+            "Return a translations array of {id, text} objects, one per input.\n"
+            + json.dumps([{"id": i, "text": text} for i, text in enumerate(texts)], ensure_ascii=False)
+        )
     response = client.models.generate_content(
         model=GEMINI_MODEL, contents=prompt,
         config=types.GenerateContentConfig(
@@ -196,6 +267,132 @@ def _gemini_translate_one(text: str, source_lang: str, api_key: str) -> str:
     if not _is_valid_translation(text, result):
         raise ValueError("Gemini did not return a complete Khmer translation.")
     return result
+
+
+def _extract_glossary_fallback(texts: List[str]) -> dict[str, str]:
+    """Deterministic fallback extracting repeated Latin proper nouns / technical codes."""
+    counts: dict[str, int] = {}
+    for line in texts:
+        for tok in re.findall(r"\b[A-Z][A-Za-z0-9\-]{1,18}\b", line or ""):
+            counts[tok] = counts.get(tok, 0) + 1
+    return {tok: tok for tok, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))[:25] if n >= 2 or "-" in tok}
+
+
+def extract_glossary_terms(texts: List[str], source_lang: str = "auto", api_key: str = "") -> dict[str, str]:
+    """Extract consistent character/place/technical terminology for a whole video script."""
+    sample_lines = [t.strip() for t in texts if t and t.strip()][:120]
+    if not sample_lines:
+        return {}
+    key = (api_key or _load_gemini_key_from_db()).strip()
+    client = _get_gemini_client(key)
+    if client is None:
+        return _extract_glossary_fallback(sample_lines)
+    schema = {
+        "type": "OBJECT",
+        "properties": {"terms": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {"source": {"type": "STRING"}, "khmer": {"type": "STRING"}},
+                "required": ["source", "khmer"],
+            },
+        }},
+        "required": ["terms"],
+    }
+    prompt = (
+        f"Analyze these subtitle lines ({source_lang}) and extract up to 30 key proper names, "
+        "places, technical terms, or brand names that must stay consistent when translated to Khmer.\n"
+        + json.dumps(sample_lines, ensure_ascii=False)
+    )
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction="Return only accurate source->Khmer terminology pairs in JSON.",
+                temperature=0.0,
+                max_output_tokens=2048,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                response_mime_type="application/json",
+                response_schema=schema,
+            ),
+        )
+        payload = json.loads(response.text or "")
+        out = {}
+        for row in payload.get("terms", []):
+            src = _clean(str(row.get("source", "")))
+            dst = normalize_subtitle_text(_clean(str(row.get("khmer", ""))))
+            if src and dst:
+                out[src] = dst
+        return out
+    except Exception:
+        return _extract_glossary_fallback(sample_lines)
+
+
+def condense_translation_for_duration(
+    source: str,
+    current_khmer: str,
+    target_seconds: float,
+    actual_seconds: float,
+    *,
+    glossary: Optional[dict[str, str]] = None,
+    api_key: str = "",
+) -> str:
+    """Shorten an overly long Khmer subtitle naturally while keeping names, numbers & negation."""
+    src = (source or "").strip()
+    cur = (current_khmer or "").strip()
+    if not cur or target_seconds <= 0 or actual_seconds <= target_seconds:
+        return cur
+    key = (api_key or _load_gemini_key_from_db()).strip()
+    client = _get_gemini_client(key)
+    if client is None:
+        return cur
+    ratio = max(0.35, min(0.95, target_seconds / actual_seconds))
+    target_chars = max(6, int(len(cur) * ratio))
+    prompt = json.dumps(
+        {
+            "source": src,
+            "current_khmer": cur,
+            "actual_seconds": round(actual_seconds, 2),
+            "target_seconds": round(target_seconds, 2),
+            "target_max_khmer_chars": target_chars,
+            "glossary": glossary or {},
+        },
+        ensure_ascii=False,
+    )
+    sys_prompt = (
+        "You are an expert Khmer dubbing editor. Rewrite 'current_khmer' so it sounds natural, "
+        "spoken, and concise enough to read within target_seconds (near target_max_khmer_chars). "
+        "STRICT RULES: Never drop character names, numbers, quantities, negation (មិន/អត់/កុំ), "
+        "or key factual meaning. Return ONLY JSON {\"khmer\": \"...\"}."
+    )
+    schema = {"type": "OBJECT", "properties": {"khmer": {"type": "STRING"}}, "required": ["khmer"]}
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=sys_prompt,
+                temperature=0.1,
+                max_output_tokens=512,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                response_mime_type="application/json",
+                response_schema=schema,
+            ),
+        )
+        candidate = normalize_subtitle_text(_clean(str(json.loads(response.text or "").get("khmer", ""))))
+        if not candidate or len(candidate) >= len(cur):
+            return cur
+        if not _is_valid_translation(src or cur, candidate):
+            return cur
+        # Reject condensation if it introduced new audit regressions (dropped numbers/negation/glossary).
+        before_issues = set(audit_translation(src, cur, glossary))
+        after_issues = set(audit_translation(src, candidate, glossary))
+        if after_issues - before_issues:
+            return cur
+        return candidate
+    except Exception:
+        return cur
 
 
 def _gemini_failure_reason(exc: Exception) -> str:
@@ -388,6 +585,9 @@ class Translator:
 
     normalize_source_lang = staticmethod(_normalize_source_lang)
     is_valid_khmer_translation = staticmethod(_is_valid_translation)
+    audit_translation = staticmethod(audit_translation)
+    extract_glossary = staticmethod(extract_glossary_terms)
+    condense_translation = staticmethod(condense_translation_for_duration)
 
     @staticmethod
     def language_code(display_name: str) -> str:
@@ -414,7 +614,9 @@ class Translator:
         return detected, result
 
     def translate_batch(self, texts: List[str], source_lang: str = "auto",
-                        progress_cb: Optional[Callable[[str], None]] = None) -> List[str]:
+                        progress_cb: Optional[Callable[[str], None]] = None,
+                        *, glossary: Optional[dict[str, str]] = None,
+                        context_window: int = 0) -> List[str]:
         # Bound long paragraphs too, not only collections of short subtitles.
         flat, spans = [], []
         for text in texts:
@@ -422,14 +624,16 @@ class Translator:
             start = len(flat)
             flat.extend(_split_long_text(text) if _needs_translation(text) else [text])
             spans.append((start, len(flat)))
-        translated = self._translate_chunks(flat, source_lang, progress_cb)
+        translated = self._translate_chunks(
+            flat, source_lang, progress_cb, glossary=glossary, context_window=context_window
+        )
         results = []
         for start, end in spans:
             parts = translated[start:end]
             results.append("\n".join(parts) if parts and all(parts) else "")
         return results
 
-    def _translate_chunks(self, texts, source_lang, progress_cb):
+    def _translate_chunks(self, texts, source_lang, progress_cb, *, glossary=None, context_window=0):
         """Translate unique lines in bounded parallel batches; preserve every index."""
         if not self._gemini_key:
             self._gemini_key = _load_gemini_key_from_db()
@@ -439,6 +643,7 @@ class Translator:
         results, engines = [""] * len(texts), set()
         self.last_engine = self.last_warning = ""
         notify = progress_cb or (lambda message: None)
+        glossary_sig = json.dumps(glossary or {}, sort_keys=True, ensure_ascii=False) if glossary else ""
         groups = {}
         for index, text in enumerate(texts):
             if not text or not _needs_translation(text):
@@ -448,7 +653,7 @@ class Translator:
         pending = []
         for text, indices in groups.items():
             with self._cache_lock:
-                cache_key = (key, source_lang, text)
+                cache_key = (key, source_lang, glossary_sig, text) if glossary_sig else (key, source_lang, text)
                 cached = self._cache.get(cache_key)
                 if cached:
                     self._cache.move_to_end(cache_key)
@@ -463,13 +668,13 @@ class Translator:
         def accept(index, value, engine):
             if not _is_valid_translation(texts[index], value):
                 return
-            value = normalize_proper_nouns(value)
+            value = normalize_subtitle_text(value)
             for duplicate in groups[texts[index]]:
                 results[duplicate] = value
             engines.add(engine)
             # A temporary fallback must not prevent the next request using Flash.
             if engine == "Gemini Flash" or not key:
-                cache_key = (key, source_lang, texts[index])
+                cache_key = (key, source_lang, glossary_sig, texts[index]) if glossary_sig else (key, source_lang, texts[index])
                 with self._cache_lock:
                     self._cache[cache_key] = (value, engine)
                     self._cache.move_to_end(cache_key)
@@ -490,7 +695,20 @@ class Translator:
             with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
                 for start in range(0, len(batches), _MAX_WORKERS):
                     window = batches[start:start + _MAX_WORKERS]
-                    futures = {pool.submit(_gemini_translate_batch, [texts[i] for i in batch], source_lang, key): batch for batch in window}
+                    def _submit_batch(batch_indices):
+                        first_idx, last_idx = batch_indices[0], batch_indices[-1]
+                        prev_ctx = texts[max(0, first_idx - context_window):first_idx] if context_window > 0 else None
+                        next_ctx = texts[last_idx + 1:min(len(texts), last_idx + 1 + context_window)] if context_window > 0 else None
+                        kwargs = {}
+                        if glossary:
+                            kwargs["glossary"] = glossary
+                        if prev_ctx:
+                            kwargs["prev_context"] = prev_ctx
+                        if next_ctx:
+                            kwargs["next_context"] = next_ctx
+                        return pool.submit(_gemini_translate_batch, [texts[i] for i in batch_indices], source_lang, key, **kwargs)
+
+                    futures = {_submit_batch(batch): batch for batch in window}
                     for future in as_completed(futures):
                         batch = futures[future]
                         try:

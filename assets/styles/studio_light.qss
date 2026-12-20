@@ -64,3 +64,38 @@ QMessageBox#voiceBatchDialog { background: #f5f8fd; color: #203b5b; }
 QMessageBox#voiceBatchDialog QLabel { color: #203b5b; }
 QMessageBox#voiceBatchDialog QTextEdit { background: #fff; color: #203b5b; border-color: #bbccdf; }
 QMessageBox#voiceBatchDialog QPushButton { background: #e3eef8; color: #203b5b; border-color: #a5bfd8; }
+
+/* ── Top Toolbar Progress Gauge (0–100%) ───────────────────────────── */
+#taskProgressBar {
+    background-color: #dde3ee;
+    border: 1px solid #c3ccdc;
+}
+
+#taskProgressBar::chunk {
+    background: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #7b2cbf,
+        stop: 0.65 #892cf2,
+        stop: 1 #0ea5b8
+    );
+}
+
+#taskProgressBar[progressState="done"]::chunk {
+    background: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #0e9f6e,
+        stop: 1 #0ea5b8
+    );
+}
+
+#taskProgressBar[progressState="error"]::chunk {
+    background-color: #d92d4f;
+}
+
+#taskProgressLabel {
+    color: #1f2937;
+}
+
+#taskProgressStatus {
+    color: #5b677a;
+}

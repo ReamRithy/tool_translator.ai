@@ -90,12 +90,14 @@ class TimelineEditingTests(unittest.TestCase):
         QTest.mouseRelease(self.canvas, Qt.MouseButton.LeftButton, pos=destination)
         self.fixture.app.processEvents()
 
-    def test_reference_size_fits_and_fonts_are_compact(self):
+    def test_reference_size_fits_and_controls_are_readable(self):
+        self.fixture.window.resize(1672, 941)
+        self.fixture.app.processEvents()
         self.assertEqual(self.fixture.scroll.verticalScrollBar().maximum(), 0)
         self.assertEqual(self.fixture.scroll.horizontalScrollBar().maximum(), 0)
-        self.assertLessEqual(self.page.btn_import.font().pixelSize(), 14)
+        self.assertEqual(self.page.btn_import.font().pixelSize(), 13)
         self.assertEqual(self.page.search_box.mapTo(self.page, QPoint()).y(),
-                         self.page.replace_box.mapTo(self.page, QPoint()).y())
+                         self.page.btn_add_subtitle.mapTo(self.page, QPoint()).y())
 
     def test_scrolled_media_and_selected_clips_cannot_paint_over_track_labels(self):
         self.page.subtitle_lines = [SubtitleLine(1, 0, 2, "caption")]
@@ -132,9 +134,10 @@ class TimelineEditingTests(unittest.TestCase):
         self.page._refresh_subtitle_table()
         self.timeline.zoom.setValue(160)
         self.timeline.scroll.setValue(150)
-        label = QPoint(self.canvas.TRACK_LEFT - 20, 162)
+        voice_y = self.canvas.VOICE_TOP + 16
+        label = QPoint(self.canvas.TRACK_LEFT - 20, voice_y)
         self.assertIsNone(self.canvas.hit(QPointF(label)))
-        self.assertEqual(self.canvas.hit(QPointF(self.canvas.TRACK_LEFT + 20, 162))[:2], ("voice", 0))
+        self.assertEqual(self.canvas.hit(QPointF(self.canvas.TRACK_LEFT + 20, voice_y))[:2], ("voice", 0))
         self.timeline.selection = None
         with patch.object(self.timeline, "edit_properties") as properties:
             QTest.mouseDClick(self.canvas, Qt.MouseButton.LeftButton, pos=label)

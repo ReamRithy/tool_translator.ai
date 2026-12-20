@@ -1,8 +1,10 @@
 """Regression checks for empty audio, safe Khmer requests and partial files."""
 
+import asyncio
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -20,6 +22,8 @@ from modules.edge_speech import (
 )
 from modules.voice_cloning import SAMPLE_RATE, write_wav, _run_ffmpeg, export_clone
 from modules.text_to_speech import TextToSpeech, EdgeSpeechUnavailable, _KiriPlanError, KIRI_VOICES
+from modules.voice_batch import generate_voice_batch
+from modules.voice_catalog import DEFAULT_VOICE
 
 
 class EdgeSpeechTests(unittest.TestCase):
@@ -169,6 +173,54 @@ class EdgeSpeechTests(unittest.TestCase):
         self.assertEqual([call[0] for call in calls], [text, text])
         self.assertTrue(all(call[2]["max_retries"] == 0 for call in calls))
         self.assertEqual(self.output.read_bytes(), self.valid_mp3.read_bytes())
+
+    def test_standalone_connection_retry_waits_before_requesting_again(self):
+        attempts = 0
+
+        async def save(path):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionClosedBeforeAudio("service overloaded")
+            shutil.copyfile(self.valid_mp3, path)
+
+        with patch("modules.edge_speech.edge_tts.Communicate", return_value=SimpleNamespace(save=save)), \
+                patch("modules.edge_speech.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            synthesize_edge("សួស្តី", "km-KH-PisethNeural", "+0%", self.output)
+        sleep.assert_awaited_once_with(0.4)
+        self.assertEqual(self.output.read_bytes(), self.valid_mp3.read_bytes())
+
+    def test_long_subtitles_share_worker_limit_instead_of_multiplying_chunk_requests(self):
+        lock = threading.Lock()
+        active = peak = 0
+        overlap = threading.Event()
+
+        def communicate(text, voice, **kwargs):
+            async def save(path):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                    if active >= 2:
+                        overlap.set()
+                try:
+                    self.assertTrue(await asyncio.to_thread(overlap.wait, 3))
+                    await asyncio.sleep(0.02)
+                    shutil.copyfile(self.valid_mp3, path)
+                finally:
+                    with lock:
+                        active -= 1
+            return SimpleNamespace(save=save)
+
+        with patch("modules.edge_speech.split_speech_text", side_effect=lambda text: [text + " first", text + " second"]), \
+                patch("modules.edge_speech.edge_tts.Communicate", side_effect=communicate):
+            result = generate_voice_batch(
+                [f"passage {i}" for i in range(4)], TextToSpeech(engine="edge-tts"),
+                DEFAULT_VOICE, cache_dir=self.root, max_workers=2,
+            )
+        self.assertFalse(result.errors)
+        self.assertTrue(all(result.audio_paths))
+        self.assertEqual(peak, 2)
 
     def test_interrupted_response_is_a_connection_error_not_empty_text(self):
         with patch("modules.edge_speech.edge_tts.Communicate",

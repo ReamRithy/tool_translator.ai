@@ -97,6 +97,19 @@ class VoicePerformanceTests(unittest.TestCase):
         for text, path in zip(texts, result.audio_paths):
             self.assertIn(text.encode(), Path(path).read_bytes())
 
+    def test_seed_clone_prefetches_only_two_base_voices_and_reports_the_actual_limit(self):
+        barrier = threading.Barrier(2)
+        messages = []
+        def generate(text, voice, speed, pitch, out_path, progress_cb):
+            barrier.wait(timeout=5)
+            Path(out_path).write_bytes(b"ID3" + text.encode() + b"\0" * 1024)
+        tts = SimpleNamespace(engine="seed-vc-clone", api_key="", generate=generate)
+        result = generate_voice_batch([f"line {i}" for i in range(4)], tts, "voice",
+                                      cache_dir=self.root, max_workers=8, progress_cb=messages.append)
+        self.assertFalse(result.errors)
+        self.assertIn("2 max workers", messages[0])
+        self.assertIn("one converter", messages[0])
+
     def test_concurrent_batches_share_a_successful_identical_synthesis(self):
         started, finish = threading.Event(), threading.Event()
         calls = []
@@ -192,6 +205,9 @@ class VoicePerformanceSettingsTests(unittest.TestCase):
             database.save_setting.assert_called_with("voice_generation_workers", "2")
             self.assertEqual(page.voice_mode_combo.count(), 1)
             self.assertEqual(page.voice_combo.count(), 2)
+            self.assertEqual(page.seed_speed_combo.currentData(), "fast")
+            page.seed_speed_combo.setCurrentIndex(page.seed_speed_combo.findData("quality"))
+            database.save_setting.assert_called_with("seed_voice_mode", "quality")
             page.close()
             page.deleteLater()
             self.app.processEvents()

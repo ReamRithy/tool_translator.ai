@@ -149,11 +149,11 @@ class StudioCustomVoiceUiTests(unittest.TestCase):
         self.assertEqual(self.page.voice_combo.currentText(), self.label)
         self.assertEqual(self.page._line_audio_paths, self.fixture.clips)
 
-    def test_custom_voice_sync_reports_crowded_rows_instead_of_extreme_speedups(self):
+    def test_custom_voice_sync_fits_crowded_rows_automatically(self):
         self.page.voice_combo.setCurrentText(self.label)
         self.fixture.backend.build_dubbed_track.side_effect = None
         self.page._build_track_for_video([(0, 1, self.fixture.clips[0])], self.page.video_path)
-        self.assertEqual(self.fixture.backend.build_dubbed_track.call_args.kwargs["max_tempo"], 1.5)
+        self.assertNotIn("max_tempo", self.fixture.backend.build_dubbed_track.call_args.kwargs)
 
 
 if __name__ == "__main__":

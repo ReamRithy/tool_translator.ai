@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from modules.gemini_managed_browser import (
-    CDPConnection, ChromiumRuntime, GeminiBrowserError, fill_prompt,
+    CDPConnection, ChromiumRuntime, GeminiBrowserError, GeminiManagedBrowser, fill_prompt, wait_for_response,
 )
 
 
@@ -64,6 +64,56 @@ class ManagedGeminiTests(unittest.TestCase):
         cancel.set()
         self.assertFalse(fill_prompt(connection, "new text", cancel, Mock()))
         connection.command.assert_not_called()
+
+    def test_response_waits_until_streaming_stops_and_json_is_stable(self):
+        connection = Mock()
+        text = '{"request_id":"request-1","translations":[]}'
+        connection.evaluate.side_effect = [
+            {"kind": "waiting"},
+            {"kind": "response", "text": text, "generating": True},
+            {"kind": "response", "text": text, "generating": False},
+            {"kind": "response", "text": text, "generating": False},
+        ]
+        self.assertEqual(wait_for_response(connection, "request-1", self.cancel(), Mock()), text)
+        self.assertEqual(connection.evaluate.call_count, 4)
+        connection.command.assert_not_called()
+
+    def test_response_reader_can_be_cancelled_and_times_out_to_clipboard_fallback(self):
+        connection = Mock()
+        cancel = threading.Event()
+        cancel.set()
+        self.assertIsNone(wait_for_response(connection, "request-1", cancel, Mock()))
+        connection.evaluate.assert_not_called()
+        notify = Mock()
+        self.assertIsNone(wait_for_response(connection, "request-1", self.cancel(), notify, timeout=0))
+        self.assertEqual(notify.call_args.args[0], "manual_copy")
+
+    def test_browser_reuses_its_tab_for_next_batch_and_closes_polling(self):
+        first_ready, second_ready = threading.Event(), threading.Event()
+        connection = Mock()
+
+        def fill(conn, prompt, cancel, notify):
+            (first_ready if prompt == "first" else second_ready).set()
+            return True
+
+        def read(conn, request_id, cancel, notify, **kwargs):
+            cancel.wait(2)
+            return None
+
+        with patch("modules.gemini_managed_browser._runtime.new_page", return_value=connection) as new_page, \
+                patch("modules.gemini_managed_browser.fill_prompt", side_effect=fill), \
+                patch("modules.gemini_managed_browser.wait_for_response", side_effect=read):
+            browser = GeminiManagedBrowser("id-1", "first")
+            try:
+                self.assertTrue(first_ready.wait(2))
+                browser.start_batch("id-2", "second")
+                self.assertTrue(second_ready.wait(2))
+            finally:
+                browser.close()
+                browser._thread.join(2)
+            self.assertFalse(browser._thread.is_alive())
+            new_page.assert_called_once()
+            connection.close.assert_called_once()
 
     def test_remote_browser_debugging_urls_are_refused(self):
         with self.assertRaisesRegex(GeminiBrowserError, "outside this computer"):

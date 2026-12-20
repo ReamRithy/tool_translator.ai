@@ -1,13 +1,15 @@
 """Fill Gemini through a dedicated Chrome/Edge profile, without an extension.
 
-Only the tab created for this request is controlled. Browser input is inserted
+Only the tab created for this translation session is controlled. Browser input is inserted
 through Chromium's native input API and checked in the editor before reporting
-success. Enter/submission and sign-in are always left to the user.
+success. Completed replies are returned directly to the app, one batch at a time.
+Enter/submission and sign-in are always left to the user.
 """
 
 import http.client
 import json
 import os
+import queue
 from pathlib import Path
 import shutil
 import socket
@@ -230,13 +232,44 @@ def fill_prompt(connection, prompt, cancel, notify, timeout=300):
     return False
 
 
+def wait_for_response(connection, request_id, cancel, notify, timeout=900, previous=None):
+    """Wait for stable, non-streaming JSON; row validation happens in the UI."""
+    helper = DOM_HELPER.read_text(encoding="utf-8")
+    expression = helper + "\n(() => {\n" + """
+        if (location.origin !== 'https://gemini.google.com') return {kind: 'waiting'};
+        return globalThis.KhmerGeminiDOM.response(document, """ + json.dumps(request_id) + ");\n})()"
+    deadline = time.monotonic() + timeout
+    stable = None
+    while not cancel.is_set() and time.monotonic() < deadline:
+        try:
+            reply = connection.evaluate(expression) or {}
+        except GeminiBrowserError:
+            stable = None
+            cancel.wait(0.75)
+            continue
+        text = reply.get("text")
+        if (reply.get("kind") == "response" and not reply.get("generating")
+                and isinstance(text, str) and request_id in text and text != previous):
+            if text == stable:
+                return text
+            stable = text
+        else:
+            stable = None
+        cancel.wait(0.75)
+    if not cancel.is_set():
+        notify("manual_copy", "Automatic reading timed out. Copy Gemini's complete JSON response to import this batch.")
+    return None
+
+
 class GeminiManagedBrowser:
     def __init__(self, request_id, prompt):
-        self.request_id = request_id
-        self.prompt = prompt
         self._lock = threading.Lock()
         self._cancel = threading.Event()
+        self._batch_cancel = threading.Event()
+        self._jobs = queue.Queue()
+        self._response = None
         self._state = ("starting", "Opening the dedicated Gemini browser…")
+        self.start_batch(request_id, prompt)
         self._thread = threading.Thread(target=self._run, daemon=True, name="gemini-browser-fill")
         self._thread.start()
 
@@ -244,6 +277,21 @@ class GeminiManagedBrowser:
     def state(self):
         with self._lock:
             return self._state
+
+    @property
+    def response(self):
+        with self._lock:
+            return self._response
+
+    def start_batch(self, request_id, prompt):
+        """Reuse this session's tab; interrupt a previous clipboard-completed batch."""
+        with self._lock:
+            self._batch_cancel.set()
+            self._batch_cancel = threading.Event()
+            self.request_id, self.prompt = request_id, prompt
+            self._response = None
+            self._state = ("starting", "Preparing the next subtitle batch…")
+            self._jobs.put((request_id, prompt, self._batch_cancel))
 
     def _notify(self, state, message):
         with self._lock:
@@ -253,7 +301,29 @@ class GeminiManagedBrowser:
         connection = None
         try:
             connection = _runtime.new_page(self._cancel)
-            fill_prompt(connection, self.prompt, self._cancel, self._notify)
+            while not self._cancel.is_set():
+                try:
+                    request_id, prompt, cancel = self._jobs.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if cancel.is_set():
+                    continue
+
+                def notify(state, message):
+                    if not cancel.is_set():
+                        self._notify(state, message)
+
+                if not fill_prompt(connection, prompt, cancel, notify):
+                    continue
+                previous = None
+                while not cancel.is_set():
+                    result = wait_for_response(connection, request_id, cancel, notify, previous=previous)
+                    if result is None:
+                        break
+                    previous = result
+                    with self._lock:
+                        if not cancel.is_set() and self.request_id == request_id:
+                            self._response = result
         except ImportError:
             self._notify("error", "Browser support is missing. Install requirements.txt and restart the studio.")
         except GeminiBrowserError as exc:
@@ -269,3 +339,4 @@ class GeminiManagedBrowser:
     def close(self):
         # Keep Gemini open for the user to press Enter/read/Copy. Only stop work.
         self._cancel.set()
+        self._batch_cancel.set()

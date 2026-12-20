@@ -125,6 +125,24 @@ class VoiceBatchTests(unittest.TestCase):
         self.assertEqual(len(result.errors), 36)
         self.assertFalse(any(result.audio_paths))
 
+    def test_sustained_no_audio_outage_throttles_and_defers_remaining_rows(self):
+        def all_no_audio(text, *args, **kwargs):
+            self.calls.append(text)
+            raise EdgeSpeechUnavailable("Microsoft completed this request without audio.", failure_kind="no_audio")
+
+        self.tts.generate = all_no_audio
+        with patch("modules.voice_batch.sleep"):
+            result = generate_voice_batch(
+                [f"line {i}" for i in range(40)],
+                self.tts,
+                "male",
+                cache_dir=self.root,
+                retry_policy=VoiceRetryPolicy(connection_delay=0.4, rate_limit_delay=3.0),
+            )
+        self.assertEqual(len(result.errors), 40)
+        self.assertGreater(len(result.deferred), 25)
+        self.assertLess(len(self.calls), 60)
+
     def test_persistent_rate_limit_uses_only_bounded_recovery_requests(self):
         def limited(*args, **kwargs):
             self.calls.append(args[0])

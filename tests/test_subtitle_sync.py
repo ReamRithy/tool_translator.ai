@@ -228,6 +228,21 @@ class SubtitleSyncTests(unittest.TestCase):
         self.assertLess(np.max(np.abs(samples[:round(.18 * RATE)])), .003)
         self.assertGreater(np.max(np.abs(samples[round(.23 * RATE):round(.6 * RATE)])), .1)
 
+    def test_modest_slowdown_preserves_pitch_exact_starts_and_breathing_gap(self):
+        first = self.clip("brisk", tone(1.0, 220))
+        second = self.clip("next", tone(0.5, 440))
+        self.processor.build_dubbed_track(
+            [(0.0, 2.0, first), (2.0, 3.0, second)],
+            3.0, str(self.output), cache_dir=self.cache, min_tempo=0.88, breath_ms=60,
+        )
+        samples = read_audio(self.output)
+        # Short first clip slowed gently within [0.88x, 1.0x], keeping exact pitch (220 Hz)
+        self.assertAlmostEqual(frequency(samples[round(0.2 * RATE):round(1.05 * RATE)]), 220, delta=6)
+        # Breathing gap before cue 2 at t=2.00s
+        self.assertLess(np.max(np.abs(samples[round(1.945 * RATE):round(1.995 * RATE)])), .002)
+        # Cue 2 still starts right at 2.00s and keeps 440 Hz pitch
+        self.assertAlmostEqual(frequency(samples[round(2.03 * RATE):round(2.45 * RATE)]), 440, delta=8)
+
 
 if __name__ == "__main__":
     unittest.main()

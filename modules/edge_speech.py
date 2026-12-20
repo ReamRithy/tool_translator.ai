@@ -19,25 +19,26 @@ from edge_tts.exceptions import (
 
 from modules.audio_continuity import trim_outer_silence
 from modules.speech_pacing import split_sentences
-from modules.speech_retry import retry_after_seconds
+from modules.speech_retry import VoiceRetryPolicy, current_speech_budget, retry_after_seconds
 from modules.video_processor import _ffmpeg_bin
 
 MAX_REQUEST_BYTES = 1800
 RECOVERY_REQUEST_BYTES = 450
 MIN_REQUEST_BYTES = 160
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 2
 CHUNK_CONCURRENCY = 8
-CONNECT_TIMEOUT_SEC = 5
-RECEIVE_TIMEOUT_SEC = 12
-SAVE_TIMEOUT_SEC = 18
+CONNECT_TIMEOUT_SEC = 4
+RECEIVE_TIMEOUT_SEC = 8
+SAVE_TIMEOUT_SEC = 14
 
 
 class EdgeSpeechError(RuntimeError):
-    def __init__(self, message, *, service_unavailable=False, failure_kind="", retry_after=None):
+    def __init__(self, message, *, service_unavailable=False, failure_kind="", retry_after=None, interrupted=False):
         super().__init__(message)
         self.service_unavailable = service_unavailable
         self.failure_kind = failure_kind
         self.retry_after = retry_after
+        self.interrupted = interrupted
 
 
 def clean_speech_text(text):
@@ -136,10 +137,12 @@ def _classify_error(exc, voice, attempt):
         kind = "connection"
     return (
         EdgeSpeechError(
-            f"Online speech failed for {voice} after {attempt + 1} attempts. {detail}",
+            f"Online speech failed for {voice} after {attempt + 1} "
+            f"{'attempt' if attempt == 0 else 'attempts'}. {detail}",
             service_unavailable=True,
             failure_kind=kind,
             retry_after=retry_after,
+            interrupted=interrupted,
         ),
         no_audio,
         rate_limited or server_wait or access_denied,
@@ -147,8 +150,11 @@ def _classify_error(exc, voice, attempt):
 
 
 async def _save_part(text, voice, rate, destination, notify, pitch="+0Hz", semaphore=None):
+    budget = current_speech_budget()
+    max_attempts = budget.max_attempts if budget is not None else MAX_ATTEMPTS
+
     async def _run_attempts():
-        for attempt in range(MAX_ATTEMPTS):
+        for attempt in range(max_attempts):
             destination.unlink(missing_ok=True)
             try:
                 communicate = edge_tts.Communicate(
@@ -168,10 +174,10 @@ async def _save_part(text, voice, rate, destination, notify, pitch="+0Hz", semap
                 destination.unlink(missing_ok=True)
                 err, no_audio, immediate_stop = _classify_error(exc, voice, attempt)
                 split_now = no_audio and len(_recovery_chunks(text)) > 1
-                if attempt == MAX_ATTEMPTS - 1 or split_now or immediate_stop:
+                if attempt == max_attempts - 1 or split_now or immediate_stop:
                     raise err from exc
-                delay = 0.08 * (attempt + 1)
-                notify(f"Speech retry ({attempt + 2}/{MAX_ATTEMPTS})…")
+                delay = max(0.08, VoiceRetryPolicy().delay(err, attempt + 1))
+                notify(f"Speech retry ({attempt + 2}/{max_attempts})…")
                 await asyncio.sleep(delay)
             except ValueError as exc:
                 raise EdgeSpeechError(f"Invalid speech request: {exc}") from exc
@@ -267,7 +273,9 @@ def synthesize_edge(text, voice, rate, out_path, progress_cb=None, *, pitch="+0H
         temp = Path(directory)
 
         async def _synthesize():
-            semaphore = asyncio.Semaphore(CHUNK_CONCURRENCY)
+            budget = current_speech_budget()
+            concurrency = min(CHUNK_CONCURRENCY, budget.max_concurrency) if budget else CHUNK_CONCURRENCY
+            semaphore = asyncio.Semaphore(concurrency)
             tasks = []
             for idx, chunk in enumerate(chunks):
                 notify(f"Generating Khmer speech {idx + 1}/{len(chunks)} ({voice})…")
@@ -300,7 +308,11 @@ def synthesize_edge_segments(segments, progress_cb=None, *, max_concurrency=CHUN
         temp = Path(directory)
 
         async def _run_all():
-            semaphore = asyncio.Semaphore(max(1, max_concurrency))
+            budget = current_speech_budget()
+            concurrency = max(1, max_concurrency)
+            if budget is not None:
+                concurrency = min(concurrency, budget.max_concurrency)
+            semaphore = asyncio.Semaphore(concurrency)
 
             async def _run_one(item_idx, chunks, voice, rate, pitch, label):
                 if label:

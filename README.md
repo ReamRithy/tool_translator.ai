@@ -18,6 +18,48 @@ FFmpeg, backed by SQLite.
 | **Voice Generator** | Two original Microsoft Khmer voices: Piseth and Sreymom; adjustable speed & pitch |
 | **Video & Subtitle Studio** | Import video → extract audio → transcribe (Whisper) → translate → generate Khmer voice per line → merge dubbed track → export MP4. Full subtitle table editor (search/replace, per-line regenerate), SRT/TXT import & export, log console, audio timeline |
 | **Settings** | Dark/Light theme, default STT model & voice, clear history, open data folders |
+| **Motion Banner Studio** | Six Promo templates, product images, Khmer title, phone/Page, animated preview, repeat timing, subtitle clearance and MP4 export. Independent from the existing Logo inspector. |
+
+### Phone editing workspace and motion banners
+
+The studio opens with a 9:16 preview on the left, stacked source/Khmer subtitle
+rows in the center, the timeline below, and inspectors on the right. The project
+menu still provides other pages and Ctrl+B opens navigation. Right-click a subtitle
+to edit its source, keep original audio, regenerate its voice, duplicate or delete it.
+
+In **Promo**, choose Modern White, Luxury Gold, Neon Glow, Glass, 3D Product or
+Minimal. Upload one product image, or select several to cycle products. Set title,
+phone, animation, speed, position, width and start/end time. The default is **Pop Up**,
+**Bottom center**, **85%** width. Expand **Page, logo & repeat** for Facebook Page,
+Khmer benefits text, an optional banner logo and repeat interval in minutes
+(zero disables repetition). **Avoid subtitles** reserves space above a lower banner
+in both preview and export. **Preview Banner** plays the animation even while the
+video is paused. **Export Video** includes the banner with original or dubbed audio.
+
+The separate **Logo** tab retains its upload, corner position, size, opacity and
+timing controls. Banner timing can also be moved or trimmed on its timeline track
+with Undo/Redo support. 3D Rotation is a stylized rotation of a flat image; it does
+not reconstruct unseen sides of a product or load 3D models.
+
+Hold **Alt** and drag the body of a **Motion Banner** clip to copy it to another
+time. Each copy keeps the product, template and animation settings and has its own
+timing. Move or trim copies normally, double-click a copy to enter exact times,
+and use Delete, Ctrl+Z / Ctrl+Y to delete or undo/redo. Alt-click without dragging
+does not create a copy. All copies appear in live playback and Export Video.
+
+Drag a visible banner directly in the video preview to place it freely, including
+in the black padding of the phone canvas. The Position field changes to **Custom
+(drag)**; selecting a preset restores automatic placement. Each copied banner has
+its own placement, and preview drags support Ctrl+Z / Ctrl+Y. With output size
+**Original**, custom placement exports on a canvas matching the preview's aspect
+ratio (up to 1080 pixels wide), using padding to preserve the source image.
+
+**Upload Banner**, beside **Replace Image**, imports a finished PNG/JPG/WebP/BMP
+banner from your device. It preserves the image's proportions and transparency
+and uses the complete artwork in preview and export. Position, size, animation,
+timing, repetition and Alt-drag copies remain available. Text/logo fields are
+disabled while using finished artwork. Select a visual template or use Replace
+Image to return to composing a banner from a product photo.
 
 ### Microsoft Khmer voices
 
@@ -97,13 +139,42 @@ video keyframes, and CapCut project import/export are outside its current featur
 
 ### Short subtitles for each spoken phrase
 
+Recognition defaults to **medium**, instead of tiny. Change the model and
+**Source audio language** in **Subtitle Editor → •••**, or in **Settings →
+Default Engines**. Both choices are saved and Settings changes apply to the open
+studio. For Chinese narration, select **Chinese / 中文** to keep the recognizer
+on the intended language. **large-v3** is also available; larger models need more
+memory and processing time, and download on first use. Changing models reloads
+the recognizer, so a previously loaded tiny model cannot override your choice.
+
 **Transcribe SRT** requests word timestamps from Faster-Whisper and the OpenAI
 Whisper fallback. It builds individual captions at sentence endings, pauses and
 word boundaries, with a target maximum of six seconds and two lines of text.
 Chinese, Khmer and Latin punctuation are supported. A 30-second recognition block
 is separated into short rows using the words' actual start/end times. Existing
 uploaded SRT files retain their original segmentation. Transcribe an existing
-video again to replace old paragraph-sized rows.
+video again to replace old paragraph-sized rows. Adjacent fragments shorter than
+1.2 seconds are joined within the same cue limits, without crossing sentence
+endings or gaps over 0.3 seconds. Both recognition engines flag low-confidence,
+possible non-speech and repetitive output as **Needs Review**; these markers
+remain attached when fragments are joined. Recognition uses beam search and
+resets text context between decoding windows to reduce repetition loops.
+
+Faster-Whisper also checks transcript gaps of at least 1.6 seconds for speech.
+Gaps containing at least 0.55 seconds of VAD-detected speech are decoded again,
+with confidence and repetition filtering. Recovered word times stay within the
+gap, and already decoded words are excluded to prevent overlapping recovery rows.
+Unsupported zero-duration words at a recovered segment's end are omitted and
+the retained text is marked **Needs Review**; final punctuation is preserved.
+This addresses dialogue skipped at decoding-window boundaries in narration with
+background music; it does not guarantee that every recognized word is correct.
+
+**Settings → Default Engines → Speech recognition device** offers CPU (the
+default) or NVIDIA GPU (CUDA), applied on the next transcription. CUDA needs a
+compatible GPU and runtime; on Windows the app can find the project's installed
+`.cache/seed_cuda_runtime/Lib/site-packages/torch/lib` DLLs automatically.
+Faster-Whisper uses `int8_float16` for large CUDA models to reduce VRAM use.
+The Python API keeps `SpeechToText(device="cpu")` as its default.
 
 Long segments without usable word alignment report an error rather than inventing
 equally spaced timings. Recognition and alignment still depend on the model and
@@ -117,10 +188,11 @@ After transcription, every subtitle appears in the table. Two buttons below it
 translate **all** rows, including rows hidden by search:
 
 - **១- បកប្រែក្នុងកម្មវិធី** uses the app's configured translation engines.
-- **២- បកប្រែជាមួយ Gemini** copies a complete translation prompt and opens Gemini web.
-  The studio opens a dedicated Chrome/Edge window, fills every subtitle row and the
+- **២- បកប្រែជាមួយ Gemini** splits subtitles into batches of **up to 100 lines**
+  (1–100, 101–200, and so on) and opens Gemini web.
+  The studio opens a dedicated Chrome/Edge window, fills the current batch and the
   Khmer translation instructions with native browser input, then checks that the
-  entire prompt is present. **Press Enter** in Gemini to start translating.
+  entire prompt is present. **Press Enter for each batch** in Gemini to start translating.
   No browser extension or Gemini API key is needed.
 
 Chrome or Edge must be installed. The studio uses its own persistent browser profile
@@ -130,16 +202,24 @@ are completed by you. The studio waits for Gemini's editor before inserting text
 reports an error if it cannot verify the complete prompt. Browser policies may prevent
 the local connection. The **Gemini help** link below the table explains the workflow.
 
-Keep the desktop app running. Once Gemini finishes, click **Copy** on its complete
-JSON response/code block. The app automatically validates and imports every Khmer
-translation into its original row, even while the app is in the background.
-If the browser connection fails, the complete prompt remains on the clipboard.
+Keep the desktop app running. Once Gemini finishes, the studio automatically reads
+its complete JSON reply, validates it, and imports translations into their original
+rows without pressing Copy. The next batch is filled in the **same Gemini chat**;
+progress shows the batch number and line range. Cancel stops future batches and
+keeps translations already imported.
+If automatic reading or the browser connection fails, the current batch's complete
+prompt remains on the clipboard.
 Use **Open Gemini manually**, paste with Ctrl+V, then press Enter; automatic import
-after Copy still works.
+after Copy still works and prepares the next batch.
 
 Each request includes unique row IDs, a request ID and millisecond timestamps.
-Missing/duplicate rows, altered timestamps, invalid translations, incomplete JSON,
-and replies for a table that has since changed leave all cells untouched. Out-of-order
+Missing/duplicate rows, altered timestamps, malformed translation fields, incomplete
+JSON, and replies for a table that has since changed leave the current batch untouched.
+If a complete, aligned reply contains empty or untranslated dialogue, usable Khmer
+rows are imported immediately and the remaining row numbers are shown below the table.
+Existing text and audio for those pending rows are preserved. Ask Gemini to correct
+the complete JSON reply; automatic reading or Copy imports the corrections and then
+prepares the next batch. Cancel keeps translations already imported. Out-of-order
 responses are mapped by ID. Original floating-point timestamps are retained exactly;
 only translation text changes, and affected generated audio is invalidated.
 Gemini's translation quality, sign-in, service limits and response-size limits still
@@ -179,6 +259,39 @@ After a creation timeout, check the dashboard before retrying to avoid duplicate
 
 API fields and limits follow the [Kiri documentation](https://www.kiritts.com/docs).
 
+### VoxPocket Khmer voice cloning (experimental, optional)
+
+The [VoxPocket-TTS-Khmer model](https://huggingface.co/muyleanging/VoxPocket-TTS-Khmer)
+by Ing Muyleang is available as an optional local profile engine. The existing
+Piseth/Sreymom defaults and saved OpenVoice, Seed-VC and Kiri profiles are retained.
+
+1. Open **AI Voice → Manage Profiles** and select **VoxPocket Khmer (local, experimental)**.
+2. Click **Set Up Voice Cloning**, or run `python scripts/setup_voxpocket.py`.
+   Setup downloads the main checkpoint and installs VoxCPM in
+   `.cache/voxpocket_runtime`; it does not upgrade packages in the studio's environment.
+3. Upload a clean **6–9 second** recording (or use the 8-second Record button) and
+   enter **exactly the words spoken in it**, in the recording's original language.
+   Longer references are rejected for this provider so the transcript stays aligned.
+4. Save the profile and select **Use My Voice**, or choose the saved profile in the
+   Subtitle Studio voice menu before **Generate Voice**.
+
+VoxPocket reads Khmer directly from the reference and transcript. It does not use
+Edge or a separate Khmer VITS base voice. After setup, inference uses local files
+only; a missing model raises a setup error without substituting another voice.
+Subtitle batches serialize requests, and the worker keeps the model loaded between
+lines. Speed, pitch and narration pacing use the existing audio processing controls.
+Long inputs are split at sentence boundaries; individual sentences over 400
+characters require additional punctuation. Model revision is pinned to
+`7c4390ed1813b56a5b4c36d5ec29ee6d12eccbcb`, with VoxCPM `2.0.3` and its original
+output sample rate read from the loaded model.
+
+The model card lists Apache-2.0. The integration has automated routing, persistence
+and audio pipeline tests; the actual checkpoint's pronunciation, speaker similarity
+and Chinese-reference-to-Khmer quality still need listening tests with your samples.
+Compare the same ten Khmer phrases and check each generated duration against its
+SRT interval before choosing a default. Setup is a multi-GB download; GPU memory
+requirements and CPU speed depend on your machine.
+
 ### Reliable, resumable subtitle voices
 
 **Generate Voice** defaults to Fast (up to eight requests). Khmer VITS starts
@@ -198,8 +311,16 @@ Concurrent requests for the same cached utterance share the completed result.
 Kiri reuses one HTTP connection pool per worker throughout the batch; pools close
 when the batch finishes, including failures. Existing cached voices remain reusable.
 
-Temporary connection, empty-audio and rate-limit failures reduce concurrency and
-retry the missing passage up to three batch attempts after a shared cooldown.
+Subtitle batches own all Edge connection retries: each batch attempt sends one
+request per phrase, with at most three batch attempts, instead of nesting four
+provider attempts inside each batch attempt. Long subtitles divide the selected
+request limit between workers, so parallel lines cannot each open eight more
+requests. Standalone Edge synthesis allows at most two attempts.
+
+Connection and rate-limit failures reduce concurrency immediately and retry the
+missing passage after a shared cooldown. Healthy responses restore concurrency
+gradually; repeated failures among recent responses keep the batch at one request.
+Successful clips are saved before waiting for the cooldown.
 HTTP `Retry-After` is respected; waits longer than one minute are deferred for a
 later manual resume. A persistent outage gets only a bounded number of recovery
 checks instead of sending every remaining subtitle to an unavailable service.
@@ -524,9 +645,10 @@ voice is tried before applying the uploaded reference. Partial downloads are
 discarded; an output is saved only when every segment succeeds. An online service
 outage can still prevent generation; the app reports it without changing the profile.
 
-Empty-audio responses now receive up to four attempts with increasing delays.
-If a longer passage still receives no audio, it is retried in shorter phrases
-with the same voice and speed. Smart pacing forwards retry progress, converts
+Long passages that receive an empty-audio response are immediately retried in
+shorter phrases with the same voice and speed. Short passages use at most two
+standalone attempts or three attempts managed by the subtitle batch. Smart
+pacing forwards retry progress, converts
 speech and pauses to matching PCM audio, and publishes the completed file only
 after joining succeeds. It also uses bundled FFmpeg when system FFmpeg is absent.
 
@@ -626,7 +748,7 @@ to refresh the menu. Native Microsoft voices retain their own speaker identities
 Local OpenVoice conversion keeps the reference recording on your computer and
 uses Edge for Khmer pronunciation. Voice similarity varies with the recording.
 
-**Seed-VC Quality (local, slower)** is an optional profile engine. Set it up with
+**Seed-VC (local, Fast / Quality)** is an optional profile engine. Set it up with
 `.\venv311\Scripts\python.exe scripts\setup_seed_voice.py`, then select it in
 Manage Profiles. Its dependencies live in `vendor/seedvc_runtime`, separately
 from the app's packages. Models are downloaded from their official repositories
@@ -634,6 +756,37 @@ and verified by checksum. Conversion runs offline in a persistent worker; Edge
 still receives the synthesis text for Khmer pronunciation. The reference audio
 is not uploaded. This uses the [Seed-VC project](https://github.com/Plachtaa/seed-vc)
 at a pinned revision; its upstream GPL-3.0 license is retained in the runtime.
+
+In **Settings → Standard Seed-VC profiles**, **Fast** uses 8 diffusion steps and a
+6-second speech prompt; Balanced uses 15 steps/8 seconds, and Quality uses
+25 steps/10 seconds. Fast is the default. Fewer steps can reduce speaker detail;
+choose Quality when the result needs more refinement. Cache identities include
+the mode so outputs from different settings are not confused.
+Fast/Balanced also shorten Whisper's padded encoder window for short subtitle
+clips, with a small context margin. Quality retains the original full window.
+
+Profiles marked **Seed-VC · Fine-tuned** use Quality automatically. Each profile
+has a prepared WAV and its own local weights in `models/seed_vc/finetuned/`.
+The worker checks that the weights match both the reference and the installed
+base model. It restores the base weights when changing profiles. The audio
+cache distinguishes different checkpoints even when the text and WAV match.
+Editing a profile's notes retains its weights. Uploading a different recording
+creates a standard reference voice when saved. Keep the original profile if
+you want to continue using its trained voice.
+
+Reference speech detection and semantic/mel/style/length-regulator features are
+cached across subtitle lines, including when prepared recordings have different
+temporary filenames. Two base-speech producers overlap pronunciation with one
+serialized converter; the model's mutable inference buffers are never used by
+two conversion requests simultaneously.
+
+For an NVIDIA GPU, run `python scripts/setup_seed_cuda.py` once. It installs
+the [matching PyTorch CUDA packages](https://pytorch.org/get-started/previous-versions/)
+in `.cache/seed_cuda_runtime`, leaving the studio's main Python environment in
+place. After the CUDA tensor check succeeds, new Seed-VC workers automatically
+select that runtime and report the GPU name in Console. Without it, the worker
+continues on CPU. Restart the studio after saving any unsaved subtitles to use
+updated worker code in an already-running generation session.
 
 For a fully offline voice profile, choose **Local Khmer VITS (offline)** under
 **Khmer reading** in Manage Profiles. The reading engine is saved with the profile

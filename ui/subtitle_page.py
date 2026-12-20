@@ -1,8 +1,8 @@
 """
 subtitle_page.py
 -----------------
-Three-column video-dubbing workspace: video and log on the left,
-subtitle editing in the center, and voice/audio/masking settings on the right.
+Video-dubbing workspace with a phone preview at left, stacked subtitle rows,
+a multi-track timeline below the editor, and independent Logo/Promo inspectors.
 The layout is built in studio_layout.py; media operations remain here.
 
 Runs every heavy operation (whisper, translation, tts, ffmpeg) on a
@@ -10,20 +10,29 @@ background QThread (see ui/worker.py) so the UI never freezes.
 """
 
 import os
+import re
 import html
 import uuid
 import bisect
 import hashlib
 import json
-from PyQt6.QtCore import Qt, QUrl, QTimer
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import Qt, QUrl, QTimer, QTime
+from PyQt6.QtGui import QDesktopServices, QPixmap
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtWidgets import (
     QWidget, QPushButton, QTableWidgetItem, QFileDialog, QMessageBox, QApplication,
+    QInputDialog, QDialog,
 )
 
-from modules.speech_to_text import SpeechToText
+from modules.speech_to_text import SpeechToText, normalize_model_size, normalize_stt_device
 from modules.translator import Translator
+from modules.khmer_text_normalizer import apply_pronunciation_map, normalize_subtitle_text
+from modules.subtitle_quality import (
+    audit_subtitle_lines,
+    auto_fit_subtitles,
+    load_project_terminology,
+    save_project_terminology,
+)
 from modules.text_to_speech import AUDIO_DIR, TextToSpeech
 from modules.voice_batch import generate_voice_batch, generate_cached_voice, DEFAULT_WORKERS
 from modules.subtitle_generator import SubtitleGenerator, SubtitleLine
@@ -32,6 +41,12 @@ from modules.database_manager import db
 from modules.gemini_handoff import GeminiHandoff, GeminiHandoffError
 from modules.gemini_managed_browser import GeminiManagedBrowser
 from modules.caption_layout import caption_anchor
+from modules.overlay_effects import (
+    ProductPromoConfig,
+    TextMotionConfig,
+    format_timecode_hms,
+    parse_timecode_seconds,
+)
 from ui.worker import Worker, error_summary
 from ui.video_mask_dialog import VideoMaskDialog
 
@@ -45,6 +60,8 @@ class SubtitlePage(QWidget):
         self.subtitle_lines: list[SubtitleLine] = []
         self.detected_language: str | None = None
         self._worker = None
+        self._task_progress_percent = 0
+        self._task_duration_hint = 0.0
         self._preview_video_path = None
         self._pending_preview_path = None
         self._preview_files = set()
@@ -54,18 +71,33 @@ class SubtitlePage(QWidget):
         self._ready_preview_signature = None
         self._show_dubbed_subtitles = False
         self._burned_caption_paths = set()
+        self._baked_banner_paths = set()
+        self._banner_copies = []
         self._caption_source_size = None
         self._subtitle_order = []
         self._subtitle_starts = []
         self._sync_row_map = []
         self._video_masks = []
         self._gemini_handoff = None
+        self._gemini_expected = None
+        self._gemini_batches = ()
+        self._gemini_batch_index = 0
         self._gemini_bridge = None
         self._gemini_candidate = ""
         self._gemini_last_checked = None
         self._gemini_bridge_last_state = None
+        self._gemini_pending_rows = set()
+        self._gemini_import_message = ""
+        self._gemini_checked_replies = set()
+        self._promo_image_path = ""
+        self._preview_motion_active = False
+        self._preview_promo_active = False
+        self._motion_dirty = False
+        self._promo_dirty = False
 
-        self.stt_engine = SpeechToText(model_size="tiny")
+        self._default_stt_model = normalize_model_size(db.get_setting("stt_model", ""))
+        self._default_stt_language = db.get_setting("stt_language", "auto")
+        self.stt_engine = SpeechToText(model_size=self._default_stt_model)
         self.translator = None
         try:
             self.translator = Translator()
@@ -88,15 +120,18 @@ class SubtitlePage(QWidget):
 
         self._build_ui()
         self.player.positionChanged.connect(self._update_subtitle_overlay)
+        self.player.positionChanged.connect(self._refresh_overlays)
         self.player.positionChanged.connect(self._update_playback_time)
         self.player.durationChanged.connect(self._update_playback_time)
+        self.player.durationChanged.connect(self._on_media_duration_changed)
         self.player.playbackStateChanged.connect(self._on_player_state_changed)
         self.player.errorOccurred.connect(self._on_player_error)
         self.player.sourceChanged.connect(lambda _: self.video_widget.clear())
         self.player.tracksChanged.connect(lambda: self.player.setActiveSubtitleTrack(-1))
         self.video_widget.frameGeometryChanged.connect(self._on_caption_frame_changed)
         self.chk_burn_subtitles.toggled.connect(self._on_caption_settings_changed)
-        self.chk_auto_detect_speaker.toggled.connect(self._on_voice_settings_changed)
+        self.chk_auto_detect_speaker.toggled.connect(self._on_auto_detect_speaker_toggled)
+        self.chk_auto_detect_speaker.clicked.connect(self._on_auto_detect_speaker_clicked)
         self.voice_combo.currentTextChanged.connect(self._on_voice_settings_changed)
         self.speed_spin.valueChanged.connect(self._on_voice_settings_changed)
         self.pitch_spin.valueChanged.connect(self._on_voice_settings_changed)
@@ -104,12 +139,27 @@ class SubtitlePage(QWidget):
         self.chk_preserve_original_gaps.toggled.connect(self._on_background_settings_changed)
         self.background_volume_spin.valueChanged.connect(self._on_background_settings_changed)
         self.chk_video_masks.toggled.connect(self._on_mask_settings_changed)
+        self.chk_text_motion.toggled.connect(self._on_motion_changed)
+        self.motion_text_edit.textChanged.connect(self._on_motion_changed)
+        self.motion_dir_group.buttonClicked.connect(self._on_motion_changed)
+        self.motion_speed_slider.valueChanged.connect(self._on_motion_speed_changed)
+        self.motion_opacity_slider.valueChanged.connect(self._on_motion_opacity_changed)
+        self.motion_start_edit.editingFinished.connect(self._on_motion_changed)
+        self.motion_end_edit.editingFinished.connect(self._on_motion_changed)
+        self.chk_product_promo.toggled.connect(self._on_promo_changed)
+        self.promo_position_combo.currentIndexChanged.connect(self._on_promo_changed)
+        self.promo_size_slider.valueChanged.connect(self._on_promo_slider_changed)
+        self.promo_opacity_slider.valueChanged.connect(self._on_promo_slider_changed)
+        self.promo_start_edit.editingFinished.connect(self._on_promo_changed)
+        self.promo_end_edit.editingFinished.connect(self._on_promo_changed)
         self._gemini_clipboard_timer = QTimer(self)
         self._gemini_clipboard_timer.setSingleShot(True)
         self._gemini_clipboard_timer.timeout.connect(self._process_gemini_clipboard)
         self._gemini_bridge_timer = QTimer(self)
         self._gemini_bridge_timer.setInterval(1000)
         self._gemini_bridge_timer.timeout.connect(self._check_gemini_bridge)
+        self._gemini_resume_state = None
+        self._last_global_speed = float(self.speed_spin.value())
         QApplication.clipboard().dataChanged.connect(self._on_gemini_clipboard_changed)
         QApplication.instance().aboutToQuit.connect(self._close_gemini_bridge)
 
@@ -119,6 +169,7 @@ class SubtitlePage(QWidget):
     def _build_ui(self):
         from ui.studio_layout import build_studio_ui
         build_studio_ui(self)
+        self.preview_stage.banner_page = self
 
     def closeEvent(self, event):
         self.timeline.shutdown()
@@ -128,7 +179,17 @@ class SubtitlePage(QWidget):
     # Logging helper
     # ================================================================== #
     def log(self, message: str):
-        self.log_console.append(message)
+        lowered = message.lower()
+        failed = any(word in lowered for word in ("error", "failed", "failure"))
+        completed = any(word in lowered for word in ("completed", "complete", "saved", "loaded"))
+        color = "#ff6f86" if failed else "#00dfb2" if completed else "#a777ff"
+        mark = "✕" if failed else "✓" if completed else "›"
+        timestamp = QTime.currentTime().toString("HH:mm:ss")
+        self.log_console.append(
+            f'<p style="margin: 6px 0 12px 0"><span style="color:{color}">{mark}</span>'
+            f' &nbsp;<span style="color:#aeb7c4">[{timestamp}]</span>'
+            f' &nbsp;{html.escape(message)}</p>'
+        )
         self.status_label.setText(message[:120])
         if hasattr(self.window(), "statusBar"):
             self.window().statusBar().showMessage(message[:160])
@@ -158,9 +219,16 @@ class SubtitlePage(QWidget):
         self._dubbed_audio_path = None
         self._exported_video_path = None
         self._preview_video_path = None
+        if hasattr(self, "media_filename_label"):
+            self.media_filename_label.setText(os.path.basename(path))
+            self.media_thumb_label.setPixmap(QPixmap())
+            self.media_thumb_label.setText("Loading…")
+            self.media_duration_badge.setText("00:00")
+            self._select_preview_source(0, load=False)
         self._load_player(path)
         self.project_id = db.create_project(os.path.basename(path), "video", path)
         self.log(f"Imported video: {path}")
+        self._set_task_progress(100, f"Imported {os.path.basename(path)}", state="done")
 
     # ================================================================== #
     # 2. Extract audio
@@ -189,10 +257,28 @@ class SubtitlePage(QWidget):
             self._warn("Please import a video / extract audio first.")
             return
         self.stt_engine.model_size = self.model_combo.currentText()
+        self.stt_engine.device = normalize_stt_device(db.get_setting("stt_device", "cpu"))
+        language = self.source_language_combo.currentData()
+        self.log(f"Transcribing with {self.stt_engine.model_size} on {self.stt_engine.device}; "
+                 f"source language: {language or 'auto detect'}.")
         self._run_task(
             self.stt_engine.transcribe, source,
             on_done=self._on_transcribe_done,
-            busy_text="Transcribing with Whisper..."
+            busy_text="Transcribing with Whisper...",
+            extra_kwargs={"language": language},
+        )
+
+    def set_transcription_defaults(self, model, language):
+        self.model_combo.setCurrentText(normalize_model_size(model))
+        index = self.source_language_combo.findData(None if language == "auto" else language)
+        self.source_language_combo.setCurrentIndex(max(0, index))
+
+    def _save_transcription_defaults(self):
+        db.save_setting("stt_model", self.model_combo.currentText())
+        db.save_setting("stt_language", self.source_language_combo.currentData() or "auto")
+        self.btn_transcribe.setToolTip(
+            f"Model: {self.model_combo.currentText()} | Language: {self.source_language_combo.currentText()}\n"
+            "Change these in Subtitle Editor → ••• → Transcription model / Source audio language."
         )
 
     def _on_transcribe_done(self, result):
@@ -205,16 +291,22 @@ class SubtitlePage(QWidget):
         self._exported_video_path = None
         self._preview_video_path = None
         self.detected_language = result.language
+        if hasattr(self, "subtitle_lang_badge"):
+            lang = (result.language or "Auto").capitalize()
+            self.subtitle_lang_badge.setText(f"({lang} → Khmer)")
         self._show_dubbed_subtitles = False
         self._ready_preview_signature = None
         self._update_subtitle_overlay(0)
         self._refresh_subtitle_table()
         self.log(f"Transcription complete. Detected language: {result.language}. "
                   f"{len(lines)} lines generated.")
+        uncertain = sum(bool(getattr(line, "review_status", "")) for line in lines)
+        review_message = (f"\nNeeds review: {uncertain} line(s). Filter by Needs Review to check them."
+                          if uncertain else "")
         QMessageBox.information(self, "បញ្ចប់ដោយជោគជ័យ ✅",
                                  f"Transcription completed successfully!\n\n"
                                  f"Language detected: {result.language}\n"
-                                 f"Lines generated: {len(lines)}")
+                                 f"Lines generated: {len(lines)}{review_message}")
 
     # ================================================================== #
     # 4. Translate all lines to Khmer
@@ -233,13 +325,17 @@ class SubtitlePage(QWidget):
             self.log("All rows keep original audio; no translation needed.")
             return
         source_lang = Translator.normalize_source_lang(self.detected_language or "auto")
+        term = load_project_terminology(getattr(self, "project_id", None))
+        extra = {"source_lang": source_lang, "context_window": 3}
+        if term.glossary:
+            extra["glossary"] = term.glossary
         self.log(f"Translating with source language: {source_lang}"
                  + (f" (Whisper: {self.detected_language})" if self.detected_language else ""))
         self._run_task(
             self.translator.translate_batch, texts,
             on_done=self._on_translate_all_done,
             busy_text="Translating subtitles to Khmer...",
-            extra_kwargs={"source_lang": source_lang},
+            extra_kwargs=extra,
         )
 
     def _on_translate_all_done(self, khmer_texts):
@@ -249,10 +345,14 @@ class SubtitlePage(QWidget):
             if getattr(line, "keep_original_audio", False):
                 continue
             if Translator.is_valid_khmer_translation(line.source_text, khmer):
-                line.khmer_text = khmer
+                line.khmer_text = normalize_subtitle_text(khmer)
+                if hasattr(line, "tts_text"):
+                    line.tts_text = ""
                 success += 1
             else:
                 failed += 1
+        term = load_project_terminology(getattr(self, "project_id", None))
+        flagged = audit_subtitle_lines(self.subtitle_lines, glossary=term.glossary)
         if success:
             self._line_audio_paths = []
             self._dubbed_audio_path = None
@@ -266,6 +366,9 @@ class SubtitlePage(QWidget):
         msg = f"Lines translated: {success}"
         if failed:
             msg += f"\nLines failed: {failed}"
+        if flagged:
+            msg += f"\nNeeds review: {len(flagged)} line(s)"
+            self.log(f"Translation quality audit flagged {len(flagged)} row(s) for review.")
         self.log(f"Translated {success}/{len(khmer_texts)} lines to Khmer.")
         self.log(f"Translation engine: {self.translator.last_engine}")
         if self.translator.last_warning:
@@ -281,7 +384,7 @@ class SubtitlePage(QWidget):
             QMessageBox.information(self, "បញ្ចប់ដោយជោគជ័យ ✅", "Translation completed!\n\n" + msg)
 
     # ================================================================== #
-    # Gemini web: send every row, then import a validated Copy automatically.
+    # Gemini web: bounded batches with automatic validated response import.
     # ================================================================== #
     def on_translate_with_gemini(self):
         if self._worker is not None and self._worker.isRunning():
@@ -293,39 +396,66 @@ class SubtitlePage(QWidget):
             self._warn(str(exc))
             return
         self._cancel_gemini_handoff()
+        self._gemini_expected = handoff
+        self._gemini_batches = handoff.batches()
+        self._start_gemini_batch()
+
+    def _start_gemini_batch(self):
+        handoff = self._gemini_batches[self._gemini_batch_index]
         self._gemini_handoff = handoff
-        prompt = handoff.prompt()
+        self._gemini_candidate = ""
+        self._gemini_last_checked = None
+        self._gemini_bridge_last_state = None
+        self._gemini_pending_rows = {row.id for row in handoff.rows}
+        self._gemini_import_message = ""
+        self._gemini_checked_replies = set()
+        term = load_project_terminology(getattr(self, "project_id", None))
+        prompt = handoff.prompt(glossary=term.glossary) if term.glossary else handoff.prompt()
         QApplication.clipboard().setText(prompt)
         try:
-            self._gemini_bridge = GeminiManagedBrowser(handoff.request_id, prompt)
+            if self._gemini_bridge and self._gemini_bridge.state[0] == "error":
+                self._close_gemini_bridge()
+            if self._gemini_bridge:
+                self._gemini_bridge.start_batch(handoff.request_id, prompt)
+            else:
+                self._gemini_bridge = GeminiManagedBrowser(handoff.request_id, prompt)
+                bridge = self._gemini_bridge
+                self.destroyed.connect(lambda _=None, connection=bridge: connection.close())
         except (OSError, RuntimeError):
-            self._gemini_bridge = None
+            self._close_gemini_bridge()
             self.log("Could not start Gemini browser support. The complete prompt remains on the clipboard.")
-        if self._gemini_bridge:
-            bridge = self._gemini_bridge
-            self.destroyed.connect(lambda _=None, connection=bridge: connection.close())
+        if self._gemini_handoff:
             self._gemini_bridge_timer.start()
         self._set_gemini_waiting_status(
-            f"កំពុងបើក Gemini ដើម្បីបញ្ចូលអត្ថបទទាំង {len(handoff.rows)} ជួរ។ "
-            "បើត្រូវចូលគណនី សូមចូលគណនីក្នុង browser ដែលបើកមកនេះ។ "
-            "ពេលអត្ថបទចូល Gemini រួច ចុច Enter ដើម្បីបកប្រែទៅភាសាខ្មែរ។ "
-            "ពេលបកប្រែចប់ ចុច Copy លទ្ធផល JSON ពេញលេញ។"
+            "កំពុងបញ្ចូលអត្ថបទទៅ Gemini។ ចូលគណនីបើចាំបាច់ រួចចុច Enter។ "
+            "លទ្ធផលនឹងចូល Tool ដោយស្វ័យប្រវត្តិ។"
         )
         if not self._gemini_bridge:
-            self._set_gemini_waiting_status("មិនអាចភ្ជាប់ browser បាន។ អត្ថបទទាំងអស់បាន Copy រួច អាចបើក Gemini ហើយចុច Ctrl+V និង Enter។")
-        self.log(f"Gemini: prepared all {len(handoff.rows)} rows. Press Enter in Gemini to translate into Khmer, then Copy the complete response.")
+            self._set_gemini_waiting_status("មិនអាចភ្ជាប់ browser បាន។ Paste អត្ថបទដែលបាន Copy ក្នុង Gemini ចុច Enter រួច Copy លទ្ធផល JSON។")
+        self.log(f"Gemini: batch {self._gemini_batch_index + 1}/{len(self._gemini_batches)}, "
+                 f"{len(handoff.rows)} rows prepared. Press Enter in Gemini; the result imports automatically.")
 
     def _set_gemini_waiting_status(self, message):
         self.gemini_status_label.show()
-        import html
+        if self._gemini_handoff:
+            offset = sum(len(batch.rows) for batch in self._gemini_batches[:self._gemini_batch_index])
+            message = (f"កញ្ចប់ {self._gemini_batch_index + 1}/{len(self._gemini_batches)} "
+                       f"· បន្ទាត់ {offset + 1}–{offset + len(self._gemini_handoff.rows)}"
+                       f"/{len(self._gemini_expected.rows)}៖ " + message)
+        self.gemini_status_label.setToolTip(message)
         self.gemini_status_label.setText(
-            html.escape(message) + ' <a href="setup">ជំនួយ Gemini</a> · <a href="manual">បើក Gemini ផ្ទាល់</a> · <a href="cancel">បោះបង់</a>'
+            html.escape(message) + ' <a href="paste">បញ្ចូលពី Clipboard</a> · <a href="setup">ជំនួយ Gemini</a> · <a href="manual">បើក Gemini ផ្ទាល់</a> · <a href="cancel">បោះបង់</a>'
         )
+        self._update_editor_height()
 
     def _on_gemini_link(self, link):
         if link == "cancel":
             self._cancel_gemini_handoff()
-            self.gemini_status_label.setText('បានបោះបង់ការរង់ចាំ។ <a href="setup">ជំនួយ Gemini</a>')
+            self.gemini_status_label.setText(
+                'បានបោះបង់ការរង់ចាំ។ <a href="paste">បញ្ចូលពី Clipboard</a> · <a href="setup">ជំនួយ Gemini</a>'
+            )
+        elif link == "paste":
+            self._import_gemini_from_clipboard_now()
         elif link == "setup":
             self._show_gemini_browser_setup()
         elif link == "manual":
@@ -337,20 +467,41 @@ class SubtitlePage(QWidget):
         dialog.setText(
             "1. Click បកប្រែជាមួយ Gemini. The studio opens its own Chrome/Edge window.\n"
             "2. Sign in to Gemini in that window if needed. Your sign-in is remembered there.\n"
-            "3. The studio fills all subtitle rows and verifies the complete text is in the input.\n"
-            "4. Press Enter yourself to translate into Khmer.\n"
-            "5. Copy Gemini's complete JSON response to import every row automatically.\n\n"
+            "3. Subtitles are split into batches of up to 100 lines; progress shows the current range.\n"
+            "4. Press Enter in Gemini for each batch.\n"
+            "5. Completed JSON replies are read, validated and imported automatically. "
+            "Usable Khmer rows appear immediately. Empty or untranslated rows stay pending; "
+            "ask Gemini to correct the complete JSON reply. The next batch is filled "
+            "in the same chat once every row is ready.\n\n"
             "No browser extension or Gemini API key is required. Keep the studio running. "
             "The studio uses a separate browser profile and leaves your usual browser windows alone.\n\n"
             "If your browser cannot connect, the full prompt is also on the clipboard. "
-            "Use Open Gemini manually, paste it with Ctrl+V, and press Enter."
+            "Use Open Gemini manually, paste it with Ctrl+V, and press Enter. "
+            "Copy its complete JSON reply; clipboard import remains available for every batch. "
+            "Cancel stops future batches and keeps translations already imported."
         )
         dialog.addButton(QMessageBox.StandardButton.Close)
         dialog.exec()
 
     def _check_gemini_bridge(self):
-        if not self._gemini_bridge or not self._gemini_handoff:
+        if not self._gemini_handoff:
             self._gemini_bridge_timer.stop()
+            return
+        request_id = self._gemini_handoff.request_id
+        reply = self._gemini_bridge.response if self._gemini_bridge else None
+        if isinstance(reply, str) and request_id in reply and reply != self._gemini_last_checked:
+            self._gemini_candidate = reply
+            self._process_gemini_clipboard()
+            if not self._gemini_handoff or self._gemini_handoff.request_id != request_id:
+                return
+        # Fallback poll in case Windows misses QClipboard.dataChanged while browser is focused.
+        clip = QApplication.clipboard().text()
+        if isinstance(clip, str) and request_id in clip and clip != self._gemini_last_checked:
+            self._gemini_candidate = clip
+            self._process_gemini_clipboard()
+            if not self._gemini_handoff or self._gemini_handoff.request_id != request_id:
+                return
+        if not self._gemini_bridge or self._gemini_import_message:
             return
         state, detail = self._gemini_bridge.state
         if state == self._gemini_bridge_last_state:
@@ -358,11 +509,12 @@ class SubtitlePage(QWidget):
         self._gemini_bridge_last_state = state
         messages = {
             "starting": "កំពុងបើក browser សម្រាប់ Gemini។",
-            "waiting_login": "សូមចូលគណនី Gemini ក្នុង browser ដែលបើកមក។ កម្មវិធីនឹងបញ្ចូលអត្ថបទទាំងអស់បន្ទាប់ពីចូលគណនី។",
+            "waiting_login": "សូមចូលគណនី Gemini ក្នុង browser ដែលបើកមក។ កម្មវិធីនឹងបញ្ចូលកញ្ចប់នេះបន្ទាប់ពីចូលគណនី។",
             "waiting_editor": "កំពុងរង់ចាំប្រអប់អត្ថបទ Gemini។ សូមបញ្ចប់ការចូលគណនី ឬផ្ទាំងស្វាគមន៍ក្នុង Gemini ប្រសិនបើមាន។",
-            "claimed": "Gemini បានភ្ជាប់។ កំពុងបញ្ចូលអត្ថបទទាំងអស់។",
-            "inserted": "អត្ថបទគ្រប់ជួរបានចូលប្រអប់ Gemini។ ចុច Enter ដើម្បីបកប្រែទៅខ្មែរ រួច Copy លទ្ធផល JSON ពេញលេញ។",
-            "submitted": "បានផ្ញើអត្ថបទទៅ Gemini។ ពេលបកប្រែចប់ ចុច Copy លទ្ធផល JSON ពេញលេញ ដើម្បីបញ្ចូលតារាងដោយស្វ័យប្រវត្តិ។",
+            "claimed": "Gemini បានភ្ជាប់។ កំពុងបញ្ចូលអត្ថបទកញ្ចប់នេះ។",
+            "inserted": "អត្ថបទគ្រប់ជួរក្នុងកញ្ចប់នេះបានចូល Gemini។ ចុច Enter។ លទ្ធផលនឹងចូល Tool ដោយស្វ័យប្រវត្តិ។",
+            "submitted": "កំពុងរង់ចាំលទ្ធផល Gemini ដើម្បីបញ្ចូលដោយស្វ័យប្រវត្តិ។",
+            "manual_copy": "អានលទ្ធផលដោយស្វ័យប្រវត្តិមិនបាន។ ចុច Copy លទ្ធផល JSON ពេញលេញ ដើម្បីបញ្ចូលកញ្ចប់នេះ។",
             "error": detail or "បញ្ចូលអត្ថបទដោយស្វ័យប្រវត្តិមិនបាន។ Paste អត្ថបទដែលបាន Copy ក្នុង Gemini រួចចុច Enter។",
         }
         if state in messages:
@@ -372,9 +524,35 @@ class SubtitlePage(QWidget):
         if not self._gemini_handoff:
             return
         text = QApplication.clipboard().text()
-        if self._gemini_handoff.request_id in text:
+        if text and self._gemini_handoff.request_id in text:
             self._gemini_candidate = text
             self._gemini_clipboard_timer.start(150)
+        elif not text:
+            # Windows clipboard lock contention can briefly return empty text during Copy.
+            self._gemini_clipboard_timer.start(150)
+
+    def _import_gemini_from_clipboard_now(self):
+        text = QApplication.clipboard().text()
+        if not text or not text.strip():
+            self._warn("Clipboard មិនមានទិន្នន័យ JSON ពី Gemini ទេ។ សូមចុច Copy លើ JSON ក្នុង Gemini ជាមុនសិន។")
+            return
+        if not self._gemini_handoff and self._gemini_resume_state:
+            handoff, expected, batches, batch_index, pending_rows = self._gemini_resume_state
+            if expected.matches(self.subtitle_lines) and handoff.request_id in text:
+                self._gemini_handoff = handoff
+                self._gemini_expected = expected
+                self._gemini_batches = batches
+                self._gemini_batch_index = batch_index
+                self._gemini_pending_rows = set(pending_rows)
+                self._gemini_bridge_timer.start()
+                self._gemini_last_checked = None
+        if not self._gemini_handoff:
+            self._warn("មិនអាចភ្ជាប់ JSON នេះទៅកញ្ចប់បច្ចុប្បន្នបានទេ។ សូមចុច បកប្រែដោយ Gemini ម្តងទៀត។")
+            return
+        self._gemini_candidate = text
+        self._gemini_last_checked = None
+        self._gemini_checked_replies.discard(hashlib.sha256(text.encode("utf-8")).digest())
+        self._process_gemini_clipboard()
 
     def _process_gemini_clipboard(self):
         handoff = self._gemini_handoff
@@ -383,34 +561,73 @@ class SubtitlePage(QWidget):
         if self._worker is not None or not self.subtitle_table.isEnabled():
             self._gemini_clipboard_timer.start(500)
             return
-        text = self._gemini_candidate
-        if text == self._gemini_last_checked:
+        text = self._gemini_candidate or QApplication.clipboard().text()
+        if not text or text == self._gemini_last_checked:
             return
         self._gemini_last_checked = text
+        # A browser reply and an older clipboard reply may coexist. Import each
+        # payload once so polling cannot repeatedly apply stale text or log it.
+        reply_digest = hashlib.sha256(text.encode("utf-8")).digest()
+        if reply_digest in self._gemini_checked_replies:
+            return
+        self._gemini_checked_replies.add(reply_digest)
         try:
-            translations = handoff.translations_from_clipboard(text)
+            translations = handoff.translations_from_clipboard(text, allow_partial=True)
         except GeminiHandoffError as exc:
+            self._gemini_import_message = str(exc)
             self._set_gemini_waiting_status(str(exc))
             self.log("Gemini import: " + str(exc))
             return
         if translations is None:
             return
-        if not handoff.matches(self.subtitle_lines):
+        if not self._gemini_expected.matches(self.subtitle_lines):
             self._cancel_gemini_handoff()
             self.gemini_status_label.setText("តារាងបានផ្លាស់ប្ដូរតាំងពីផ្ញើទៅ Gemini។ ចុច បកប្រែជាមួយ Gemini ម្ដងទៀត។")
             self.log("Gemini reply was not imported because the source rows or translations have changed.")
             return
-        # Validate the entire reply first. Only translation text is assigned;
+        # Validate the entire row mapping first. Only usable translation text is assigned;
         # original timestamps, ordering, source text and voice controls survive.
-        for row, (line, translated) in enumerate(zip(self.subtitle_lines, translations)):
+        offset = sum(len(batch.rows) for batch in self._gemini_batches[:self._gemini_batch_index])
+        for row, translated in enumerate(translations, offset):
+            if translated is None:
+                continue
+            self._gemini_pending_rows.discard(row - offset + 1)
+            line = self.subtitle_lines[row]
             if line.keep_original_audio:
                 continue
-            if line.khmer_text != translated:
-                line.khmer_text = translated
+            clean_translated = normalize_subtitle_text(translated)
+            if line.khmer_text != clean_translated:
+                line.khmer_text = clean_translated
+                if hasattr(line, "tts_text"):
+                    line.tts_text = ""
                 self._invalidate_line_audio(row)
+        term = load_project_terminology(getattr(self, "project_id", None))
+        audit_subtitle_lines(self.subtitle_lines, glossary=term.glossary)
         self._refresh_subtitle_table()
+        total = len(self._gemini_expected.rows)
+        if self._gemini_pending_rows:
+            # Keep our own imports in the edit guard so a corrected response can
+            # finish this batch, while subsequent user edits still stop import.
+            self._gemini_expected = GeminiHandoff.from_lines(self.subtitle_lines)
+            pending = ", ".join(str(offset + row_id) for row_id in sorted(self._gemini_pending_rows))
+            completed = len(handoff.rows) - len(self._gemini_pending_rows)
+            self._gemini_import_message = (
+                f"បានបញ្ចូល {completed}/{len(handoff.rows)} ជួរ។ ជួរ {pending} នៅទទេ ឬមិនទាន់ជាភាសាខ្មែរ។ "
+                "សូមឱ្យ Gemini កែ JSON ពេញលេញ។ លទ្ធផលនឹងចូលស្វ័យប្រវត្តិ ឬចុច Copy ម្តងទៀត។"
+            )
+            self._set_gemini_waiting_status(self._gemini_import_message)
+            self.log(f"Gemini: imported {completed}/{len(handoff.rows)} rows in batch "
+                     f"{self._gemini_batch_index + 1}; pending subtitle rows: {pending}.")
+            return
+        self.log(f"Gemini: imported batch {self._gemini_batch_index + 1}/{len(self._gemini_batches)} "
+                 f"({offset + len(translations)}/{total} rows completed).")
+        if self._gemini_batch_index + 1 < len(self._gemini_batches):
+            self._gemini_expected = GeminiHandoff.from_lines(self.subtitle_lines)
+            self._gemini_batch_index += 1
+            self._start_gemini_batch()
+            return
         self._cancel_gemini_handoff()
-        message = f"បានបញ្ចូលការបកប្រែពី Gemini ទាំង {len(translations)} ជួរ ដោយរក្សាពេលវេលាដើម។"
+        message = f"បានបញ្ចូលការបកប្រែពី Gemini ទាំង {total} ជួរ ដោយរក្សាពេលវេលាដើម។"
         self.gemini_status_label.setText(message + ' <a href="setup">ជំនួយ Gemini</a>')
         self.log(message)
 
@@ -421,11 +638,27 @@ class SubtitlePage(QWidget):
 
     def _cancel_gemini_handoff(self):
         if self._gemini_handoff:
-            self.gemini_status_label.setText('បានបញ្ចប់ការរង់ចាំ Gemini។ <a href="setup">ជំនួយ Gemini</a>')
+            if self._gemini_expected is not None and self._gemini_batches:
+                self._gemini_resume_state = (
+                    self._gemini_handoff,
+                    self._gemini_expected,
+                    self._gemini_batches,
+                    self._gemini_batch_index,
+                    frozenset(self._gemini_pending_rows),
+                )
+            self.gemini_status_label.setText(
+                'បានបញ្ចប់ការរង់ចាំ Gemini។ <a href="paste">បញ្ចូលពី Clipboard</a> · <a href="setup">ជំនួយ Gemini</a>'
+            )
         self._gemini_handoff = None
+        self._gemini_expected = None
+        self._gemini_batches = ()
+        self._gemini_batch_index = 0
         self._gemini_candidate = ""
         self._gemini_last_checked = None
         self._gemini_bridge_last_state = None
+        self._gemini_pending_rows = set()
+        self._gemini_import_message = ""
+        self._gemini_checked_replies = set()
         self._gemini_clipboard_timer.stop()
         self._gemini_bridge_timer.stop()
         self._close_gemini_bridge()
@@ -442,8 +675,16 @@ class SubtitlePage(QWidget):
         speed = self.speed_spin.value()
         pitch = self.pitch_spin.value()
 
-        texts = ["" if line.keep_original_audio else (line.khmer_text or line.source_text)
-                 for line in self.subtitle_lines]
+        term = load_project_terminology(getattr(self, "project_id", None))
+        texts = []
+        for line in self.subtitle_lines:
+            if getattr(line, "keep_original_audio", False):
+                texts.append("")
+                continue
+            raw_speech = (getattr(line, "tts_text", "") or "").strip() or line.khmer_text or line.source_text
+            if term.pronunciation_map and (getattr(line, "tts_text", "") or line.khmer_text):
+                raw_speech = apply_pronunciation_map(raw_speech, term.pronunciation_map)
+            texts.append(raw_speech)
         self._voice_batch_settings = (voice_label, speed)
         try:
             generation_workers = int(db.get_setting("voice_generation_workers", str(DEFAULT_WORKERS)))
@@ -465,6 +706,12 @@ class SubtitlePage(QWidget):
             voices = available_voices()
             if any(line.voice in voices for line in self.subtitle_lines):
                 options["voice_labels"] = [line.voice if line.voice in voices else voice_label for line in self.subtitle_lines]
+        line_speeds = [
+            float(line.speed) if (isinstance(getattr(line, "speed", None), (int, float)) and 0.5 <= line.speed <= 2.0) else speed
+            for line in self.subtitle_lines
+        ]
+        if any(abs(s - speed) > 1e-4 for s in line_speeds):
+            options["speeds"] = line_speeds
         self._run_task(fn, *args, on_done=self._on_generate_all_done,
                         extra_kwargs=options,
                         busy_text="Generating Khmer AI voices...")
@@ -476,7 +723,7 @@ class SubtitlePage(QWidget):
                 line.status = "Original audio — no translation / AI voice"
             elif path:
                 line.voice = result.voices[index] if getattr(result, "voices", []) else voice_label
-                line.speed = speed
+                line.speed = result.speeds[index] if getattr(result, "speeds", []) else speed
                 line.status = "Generated"
             elif index in result.errors:
                 line.status = ("Waiting — service unavailable" if index in result.deferred
@@ -486,6 +733,17 @@ class SubtitlePage(QWidget):
             if getattr(result, "speakers", []):
                 line.speaker_id = result.speakers[index]
         self._line_audio_paths = result.audio_paths
+        term = load_project_terminology(getattr(self, "project_id", None))
+        fast_or_flagged = audit_subtitle_lines(
+            self.subtitle_lines,
+            glossary=term.glossary,
+            audio_paths=self._line_audio_paths,
+            max_tempo=term.safe_max_tempo,
+        )
+        if fast_or_flagged:
+            too_fast = sum(1 for r in fast_or_flagged if self.subtitle_lines[r].review_status == "too_fast")
+            if too_fast:
+                self.log(f"Timing check: {too_fast} line(s) exceed {term.safe_max_tempo:.2f}× scene duration; use Auto-Fit or shorten text.")
         signature = self._current_dub_signature()
         if (not result.errors and signature and signature == self._ready_preview_signature
                 and self._preview_video_path and os.path.isfile(self._preview_video_path)):
@@ -587,14 +845,16 @@ class SubtitlePage(QWidget):
 
     def _build_track_for_video(self, segments, video_path, progress_cb=None):
         total_duration = self.video_proc.get_duration(video_path)
-        from modules.voice_catalog import PROFILE_PREFIX
-        custom = self.voice_combo.currentText().startswith(PROFILE_PREFIX) or any(
-            line.voice.startswith(PROFILE_PREFIX) for line in self.subtitle_lines
-        )
-        # Strong compression changes delivery and destroys the resemblance of
-        # a reference voice. Report crowded rows so their text/timing can be fixed.
-        options = {"max_tempo": 1.5} if custom else {}
-        return self.video_proc.build_dubbed_track(segments, total_duration, progress_cb=progress_cb, **options)
+        raw_cap = db.get_setting("max_sync_tempo", "")
+        kwargs = {"progress_cb": progress_cb}
+        if isinstance(raw_cap, str) and raw_cap.strip():
+            try:
+                cap = float(raw_cap.strip())
+                if cap >= 1.0:
+                    kwargs["max_tempo"] = cap
+            except ValueError:
+                pass
+        return self.video_proc.build_dubbed_track(segments, total_duration, **kwargs)
 
     def _on_merge_audio_done(self, dubbed_audio_path):
         self._dubbed_audio_path = dubbed_audio_path
@@ -633,7 +893,8 @@ class SubtitlePage(QWidget):
             self.video_proc.merge_audio_into_video, self.video_path, audio_path, path,
             extra_kwargs={"burn_subtitles": burn, "srt_path": srt_path, "normalize_audio": False,
                           **self._background_mix_kwargs(), **self._video_mask_kwargs(),
-                          **self._video_format_kwargs(), **self._timeline_mix_kwargs()},
+                          **self._video_format_kwargs(), **self._timeline_mix_kwargs(),
+                          **self._overlay_kwargs()},
             on_done=self._on_video_preview_done,
             busy_text="Preparing dubbed video preview…",
         )
@@ -642,6 +903,8 @@ class SubtitlePage(QWidget):
         self._pending_preview_path = None
         self._preview_video_path = path
         self._ready_preview_signature = self._current_dub_signature()
+        if any(b.enabled for b in self.motion_banners()):
+            self._baked_banner_paths.add(os.path.abspath(path))
         if self.timeline.sound_clips:
             self.timeline.audio_preview.mark_baked(path)
         self._load_player(path)
@@ -662,6 +925,7 @@ class SubtitlePage(QWidget):
                 continue
             self._preview_files.discard(path)
             self._burned_caption_paths.discard(os.path.abspath(path))
+            self._baked_banner_paths.discard(os.path.abspath(path))
 
     # ================================================================== #
     # 7. Preview dubbed
@@ -689,7 +953,7 @@ class SubtitlePage(QWidget):
             self._start_video_preview()
             return
 
-        if self.video_path and self.subtitle_lines:
+        if self.video_path and (self.subtitle_lines or self._overlay_kwargs()):
             self._start_sound_preview()
             return
         self._warn(
@@ -742,10 +1006,70 @@ class SubtitlePage(QWidget):
         )
         def clock(milliseconds):
             seconds = max(0, milliseconds // 1000)
-            return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+            return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}.{milliseconds % 1000:03d}"
         self.preview_time_label.setText(
             f"{clock(self.player.position())} / {clock(self.player.duration())}"
         )
+        if hasattr(self, "media_duration_badge") and self.player.duration() > 0:
+            self.media_duration_badge.setText(timestamp(self.player.duration()))
+            self.media_duration_badge.adjustSize()
+
+    def _on_media_duration_changed(self, duration_ms):
+        if duration_ms <= 0:
+            return
+        dur_sec = duration_ms / 1000.0
+        if not self._motion_dirty and hasattr(self, "motion_end_edit"):
+            self.motion_end_edit.blockSignals(True)
+            self.motion_end_edit.setText(format_timecode_hms(min(dur_sec, max(10.0, dur_sec * 0.4))))
+            self.motion_end_edit.blockSignals(False)
+        if not self._promo_dirty and hasattr(self, "promo_end_edit"):
+            self.promo_end_edit.blockSignals(True)
+            self.promo_end_edit.setText(format_timecode_hms(min(dur_sec, max(10.0, dur_sec * 0.4))))
+            self.promo_end_edit.blockSignals(False)
+        self.timeline.canvas.update()
+        self._update_media_thumbnail()
+
+    def _update_media_thumbnail(self):
+        if not hasattr(self, "media_thumb_label") or not self.video_path:
+            return
+        frame = getattr(self.video_widget, "_frame", None)
+        if frame is not None and frame.isValid():
+            img = frame.toImage()
+            if not img.isNull():
+                pix = QPixmap.fromImage(img).scaled(
+                    self.media_thumb_label.size(),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self.media_thumb_label.setPixmap(pix)
+                return
+        if not self.timeline.filmstrip.isNull():
+            cell_w = max(1, self.timeline.filmstrip.width() // 16)
+            pix = self.timeline.filmstrip.copy(0, 0, cell_w, self.timeline.filmstrip.height()).scaled(
+                self.media_thumb_label.size(),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.media_thumb_label.setPixmap(pix)
+
+    def _select_preview_source(self, index: int, *, load: bool = True):
+        if hasattr(self, "preview_source"):
+            self.preview_source.blockSignals(True)
+            self.preview_source.setCurrentIndex(1 if index else 0)
+            self.preview_source.blockSignals(False)
+        if hasattr(self, "btn_source_original") and hasattr(self, "btn_source_dubbed"):
+            self.btn_source_original.blockSignals(True)
+            self.btn_source_dubbed.blockSignals(True)
+            self.btn_source_original.setChecked(index == 0)
+            self.btn_source_dubbed.setChecked(index == 1)
+            self.btn_source_original.blockSignals(False)
+            self.btn_source_dubbed.blockSignals(False)
+        if not load:
+            return
+        if index:
+            self.on_preview_dubbed()
+        elif self.video_path:
+            self._load_player(self.video_path)
 
     def _update_subtitle_overlay(self, position_ms):
         text = ""
@@ -773,7 +1097,8 @@ class SubtitlePage(QWidget):
         anchor = caption_anchor(masks, source_size, output_size, self.video_fit_combo.currentData())
         stage = self.subtitle_overlay.parentWidget()
         stage.caption_anchor = anchor
-        stage.update_captions()
+        self._refresh_overlays()
+        self._update_media_thumbnail()
 
     def _on_caption_settings_changed(self, *_):
         self._ready_preview_signature = None
@@ -797,6 +1122,7 @@ class SubtitlePage(QWidget):
                        self._background_mix_kwargs(), self._video_mask_kwargs(),
                        self._video_format_kwargs(), self.chk_burn_subtitles.isChecked(),
                        self._timeline_mix_kwargs(),
+                       self._overlay_kwargs(),
                        [file_signature(clip.source) for clip in self.timeline.sound_clips]]
             return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
         except OSError:
@@ -869,9 +1195,283 @@ class SubtitlePage(QWidget):
                 self._burned_caption_paths.add(os.path.abspath(path))
         self._run_task(
             self.video_proc.export_timeline_video, self.video_path, path,
-            extra_kwargs={**self._timeline_mix_kwargs(), **self._video_mask_kwargs(), **self._video_format_kwargs(), **captions},
+            extra_kwargs={**self._timeline_mix_kwargs(), **self._video_mask_kwargs(),
+                          **self._video_format_kwargs(), **self._overlay_kwargs(), **captions},
             on_done=self._on_video_preview_done, busy_text="Preparing sound timeline preview…",
         )
+
+    def current_text_motion(self) -> TextMotionConfig:
+        if not hasattr(self, "chk_text_motion"):
+            return TextMotionConfig()
+        direction = next((k for k, b in self.motion_dir_buttons.items() if b.isChecked()), "right")
+        start = parse_timecode_seconds(self.motion_start_edit.text(), 0.0)
+        end = parse_timecode_seconds(self.motion_end_edit.text(), start + 10.0)
+        return TextMotionConfig(
+            enabled=self.chk_text_motion.isChecked(),
+            text=self.motion_text_edit.text(),
+            direction=direction,
+            speed=self.motion_speed_slider.value(),
+            opacity_pct=self.motion_opacity_slider.value(),
+            start=start,
+            end=end,
+        ).validated()
+
+    def current_product_promo(self) -> ProductPromoConfig:
+        if not hasattr(self, "chk_product_promo"):
+            return ProductPromoConfig()
+        start = parse_timecode_seconds(self.promo_start_edit.text(), 0.0)
+        end = parse_timecode_seconds(self.promo_end_edit.text(), start + 10.0)
+        return ProductPromoConfig(
+            enabled=self.chk_product_promo.isChecked(),
+            image_path=self._promo_image_path,
+            title="",
+            position=self.promo_position_combo.currentText(),
+            width_pct=self.promo_size_slider.value(),
+            opacity_pct=self.promo_opacity_slider.value(),
+            start=start,
+            end=end,
+        ).validated()
+
+    def update_motion_window(self, start: float, end: float):
+        if not hasattr(self, "motion_start_edit"):
+            return
+        self._motion_dirty = True
+        self.motion_start_edit.blockSignals(True)
+        self.motion_end_edit.blockSignals(True)
+        self.motion_start_edit.setText(format_timecode_hms(start))
+        self.motion_end_edit.setText(format_timecode_hms(max(start + 0.5, end)))
+        self.motion_start_edit.blockSignals(False)
+        self.motion_end_edit.blockSignals(False)
+        self._refresh_overlays()
+
+    def update_promo_window(self, start: float, end: float):
+        if not hasattr(self, "promo_start_edit"):
+            return
+        self._promo_dirty = True
+        self.promo_start_edit.blockSignals(True)
+        self.promo_end_edit.blockSignals(True)
+        self.promo_start_edit.setText(format_timecode_hms(start))
+        self.promo_end_edit.setText(format_timecode_hms(max(start + 0.5, end)))
+        self.promo_start_edit.blockSignals(False)
+        self.promo_end_edit.blockSignals(False)
+        self._refresh_overlays()
+
+    def _overlay_kwargs(self) -> dict:
+        kwargs = {}
+        motion = self.current_text_motion()
+        if motion.enabled:
+            kwargs["text_motion"] = motion.to_dict()
+        promo = self.current_product_promo()
+        if promo.enabled:
+            kwargs["product_promo"] = promo.to_dict()
+        banner = self.current_motion_banner()
+        if any(b.enabled for b in self.motion_banners()):
+            kwargs["motion_banner"] = banner.to_dict()
+        return kwargs
+
+    def current_motion_banner(self):
+        from dataclasses import replace
+        return replace(self.banner_panel.config(), copies=tuple(self._banner_copies))
+
+    def motion_banners(self):
+        from modules.motion_banner import banner_instances
+        return banner_instances(self.current_motion_banner())
+
+    def duplicate_banner(self, key):
+        config = self.motion_banners()[key]
+        self._banner_copies.append(config.to_dict())
+        return len(self._banner_copies)
+
+    def _begin_banner_drag(self, key):
+        self._banner_drag_before = self.timeline.snapshot()
+        self._banner_drag_playing = self.player.isPlaying()
+        self.player.pause()
+        self.timeline.selection = ("banner", key)
+
+    def _move_banner_preview(self, key, x, y, ratio):
+        if key == 0:
+            panel = self.banner_panel
+            panel.custom_position = (x, y, ratio)
+            panel.position.blockSignals(True)
+            panel.position.setCurrentText("Custom (drag)")
+            panel.position.blockSignals(False)
+        else:
+            self._banner_copies[key - 1] = dict(self._banner_copies[key - 1], position="Custom (drag)", x_ratio=x, y_ratio=y, canvas_ratio=ratio)
+        self._on_banner_changed()
+
+    def _finish_banner_drag(self):
+        before = getattr(self, "_banner_drag_before", None)
+        if before is not None:
+            self.timeline.commit(before)
+            self._banner_drag_before = None
+        if getattr(self, "_banner_drag_playing", False):
+            self.player.play()
+
+    def set_banner_window(self, key, start, end):
+        if key == 0:
+            self.update_banner_window(start, end)
+        else:
+            self._banner_copies[key - 1] = dict(self._banner_copies[key - 1], start=start, end=end)
+            self._on_banner_changed()
+
+    def on_preview_subtitle_line(self, row):
+        if 0 <= row < len(self.subtitle_lines):
+            self.player.setPosition(round(self.subtitle_lines[row].start * 1000))
+            self.player.play()
+
+    def _on_banner_changed(self, *_):
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        source = self.player.source().toLocalFile()
+        if source and os.path.abspath(source) in self._baked_banner_paths and self.video_path:
+            position, playing = self.player.position(), self.player.isPlaying()
+            self._load_player(self.video_path)
+            self.player.setPosition(position)
+            if not playing:
+                self.player.pause()
+        if hasattr(self, "timeline"):
+            self._refresh_overlays()
+            self.timeline.canvas.update()
+
+    def update_banner_window(self, start, end):
+        self.banner_panel.update_window(start, end)
+
+    def on_preview_banner(self):
+        if self.banner_panel.preview.isChecked():
+            self.banner_panel.enabled.setChecked(True)
+        self._on_banner_changed()
+
+    def on_upload_banner_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select product images", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if paths:
+            pix = QPixmap(paths[0])
+            if pix.isNull():
+                self._warn("This image could not be opened.")
+                return
+            self.banner_panel.set_finished_banner("")
+            self.banner_panel.image_paths = tuple(paths)
+            self.banner_panel.thumbnail.setPixmap(pix.scaled(self.banner_panel.thumbnail.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.banner_panel.enabled.setChecked(True)
+            self._on_banner_changed()
+
+    def on_upload_finished_banner(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Upload finished banner", "", "Banner Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not path:
+            return
+        pix = QPixmap(path)
+        if pix.isNull():
+            self._warn("This banner image could not be opened. Choose a PNG, JPG, WebP or BMP image.")
+            return
+        panel = self.banner_panel
+        panel.set_finished_banner(path)
+        panel.thumbnail.setPixmap(pix.scaled(panel.thumbnail.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        panel.thumbnail.setToolTip(path)
+        panel.enabled.setChecked(True)
+        self._on_banner_changed()
+        self.log("Uploaded finished banner: " + os.path.basename(path))
+
+    def on_upload_banner_logo(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select banner logo", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        if path and not QPixmap(path).isNull():
+            self.banner_panel.logo_path = path
+            self._on_banner_changed()
+
+    def _refresh_overlays(self, position_ms=None):
+        if not hasattr(self, "preview_stage"):
+            return
+        pos_sec = (self.player.position() if position_ms is None else position_ms) / 1000.0
+        banner = self.current_motion_banner()
+        source = self.player.source().toLocalFile()
+        baked_banner = bool(source and os.path.abspath(source) in self._baked_banner_paths)
+        self.preview_stage.set_overlays(
+            pos_sec,
+            self.current_text_motion(),
+            self.current_product_promo(),
+            force_motion=self._preview_motion_active,
+            force_promo=self._preview_promo_active,
+            banner_cfg=banner,
+            force_banner=self.banner_panel.preview.isChecked() and not baked_banner,
+            baked_banner=baked_banner,
+        )
+
+    def _on_motion_speed_changed(self, value: int):
+        self.motion_speed_badge.setText(f"{value} px/s")
+        self._on_motion_changed()
+
+    def _on_motion_opacity_changed(self, value: int):
+        self.motion_opacity_badge.setText(f"{value}%")
+        self._on_motion_changed()
+
+    def _on_motion_changed(self, *_):
+        self._motion_dirty = True
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        self._refresh_overlays()
+        self.timeline.canvas.update()
+
+    def _on_promo_slider_changed(self, *_):
+        self.promo_size_badge.setText(f"{self.promo_size_slider.value()}% width")
+        self.promo_opacity_badge.setText(f"{self.promo_opacity_slider.value()}%")
+        self._on_promo_changed()
+
+    def _on_promo_changed(self, *_):
+        self._promo_dirty = True
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        self._refresh_overlays()
+        self.timeline.canvas.update()
+
+    def on_upload_promo_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select logo image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not path:
+            return
+        self._promo_image_path = path
+        pix = QPixmap(path)
+        if not pix.isNull():
+            self.promo_thumb_label.setPixmap(
+                pix.scaled(
+                    self.promo_thumb_label.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            self.promo_thumb_label.setText("")
+        if not self.chk_product_promo.isChecked():
+            self.chk_product_promo.setChecked(True)
+        else:
+            self._on_promo_changed()
+        self.log(f"Logo image loaded: {os.path.basename(path)}")
+
+    def on_preview_motion(self):
+        checked = self.btn_preview_motion.isChecked()
+        self._preview_motion_active = checked
+        if checked and not self.chk_text_motion.isChecked():
+            self.chk_text_motion.setChecked(True)
+        self._refresh_overlays()
+        if checked and self.video_path:
+            cfg = self.current_text_motion()
+            self.player.setPosition(round(cfg.start * 1000))
+            self.player.play()
+        elif not checked and self.player.isPlaying():
+            self.player.pause()
+
+    def on_preview_promo(self):
+        checked = self.btn_preview_promo.isChecked()
+        self._preview_promo_active = checked
+        if checked and not self.chk_product_promo.isChecked():
+            self.chk_product_promo.setChecked(True)
+        self._refresh_overlays()
+        if checked and self.video_path:
+            cfg = self.current_product_promo()
+            self.player.setPosition(round(cfg.start * 1000))
+            self.player.play()
+        elif not checked and self.player.isPlaying():
+            self.player.pause()
 
     def _video_mask_kwargs(self):
         if not self.chk_video_masks.isChecked() or not self._video_masks:
@@ -881,6 +1481,12 @@ class SubtitlePage(QWidget):
     def _video_format_kwargs(self):
         size = self.video_format_picker.video_size
         if size is None:
+            custom = next((cfg for cfg in self.motion_banners() if cfg.enabled and cfg.position == "Custom (drag)" and cfg.canvas_ratio > 0), None)
+            if custom:
+                source = self.video_widget.display_frame_size()
+                width = max(16, min(1080, source.width() or 1080)) // 2 * 2
+                size = (width, max(16, round(width / custom.canvas_ratio / 2) * 2))
+                return {"video_size": size, "video_fit": "fit"}
             return {}
         return {"video_size": size, "video_fit": self.video_fit_combo.currentData()}
 
@@ -1003,14 +1609,106 @@ class SubtitlePage(QWidget):
         self._show_dubbed_subtitles = False
         self._update_subtitle_overlay(0)
 
+    def _on_auto_detect_speaker_toggled(self, checked: bool):
+        self._on_voice_settings_changed()
+        if checked:
+            source = self.audio_path or self.video_path
+            if source:
+                self.log("Auto Detect Speaker enabled — grouping original speakers automatically.")
+            else:
+                self.log("Auto Detect Speaker enabled — import a video/audio file to detect speakers.")
+        else:
+            self.log("Auto Detect Speaker disabled — using the selected default voice.")
+
+    def _on_auto_detect_speaker_clicked(self, checked: bool):
+        if not checked or self._worker is not None:
+            return
+        source = self.audio_path or self.video_path
+        if not source or not os.path.isfile(source):
+            self.log("Auto Detect Speaker: import a video or audio file first to analyze speakers.")
+            return
+        term = load_project_terminology(getattr(self, "project_id", None))
+        texts = []
+        for line in self.subtitle_lines:
+            if getattr(line, "keep_original_audio", False):
+                texts.append("")
+                continue
+            raw_speech = (getattr(line, "tts_text", "") or "").strip() or line.khmer_text or line.source_text
+            if term.pronunciation_map and (getattr(line, "tts_text", "") or line.khmer_text):
+                raw_speech = apply_pronunciation_map(raw_speech, term.pronunciation_map)
+            texts.append(raw_speech)
+        if not any(text.strip() for text in texts):
+            self.log("Auto Detect Speaker ready — load or transcribe subtitles to group speakers.")
+            return
+        self.on_detect_speakers()
+
+    def on_detect_speakers(self):
+        source = self.audio_path or self.video_path
+        if not source or not os.path.isfile(source):
+            self._warn("Import original video/audio to detect speakers, or turn off Auto Detect Speaker.")
+            return
+        term = load_project_terminology(getattr(self, "project_id", None))
+        texts = []
+        for line in self.subtitle_lines:
+            if getattr(line, "keep_original_audio", False):
+                texts.append("")
+                continue
+            raw_speech = (getattr(line, "tts_text", "") or "").strip() or line.khmer_text or line.source_text
+            if term.pronunciation_map and (getattr(line, "tts_text", "") or line.khmer_text):
+                raw_speech = apply_pronunciation_map(raw_speech, term.pronunciation_map)
+            texts.append(raw_speech)
+        if not any(text.strip() for text in texts):
+            self._warn("Load or transcribe subtitles before detecting speakers.")
+            return
+        from modules.speaker_detection import detect_speaker_assignments
+        voice_label = self.voice_combo.currentText()
+        timings = [(line.start, line.end) for line in self.subtitle_lines]
+        self._run_task(
+            detect_speaker_assignments, texts, voice_label, source, timings,
+            on_done=self._on_detect_speakers_done,
+            busy_text="Auto Detect Speaker: analyzing original audio…",
+        )
+
+    def _on_detect_speakers_done(self, assignments):
+        speakers, voices = assignments
+        summary = {}
+        for line, speaker, assigned_voice in zip(self.subtitle_lines, speakers, voices):
+            if getattr(line, "keep_original_audio", False):
+                line.speaker_id = ""
+                line.status = "Original audio — no translation / AI voice"
+                continue
+            line.speaker_id = speaker
+            if speaker:
+                line.voice = assigned_voice
+                summary.setdefault(speaker, assigned_voice)
+                line.status = f"{speaker} — ready"
+            else:
+                line.status = "Pending — ready"
+        self._refresh_subtitle_table()
+        if summary:
+            mapping = ", ".join(f"{spk} -> {voice}" for spk, voice in summary.items())
+            self.log(f"Auto Detect Speaker finished: {len(summary)} speaker(s) ({mapping}).")
+        else:
+            self.log("Auto Detect Speaker finished.")
+
     def _on_voice_settings_changed(self, *_):
+        sender = self.sender()
+        new_speed = float(self.speed_spin.value())
+        old_speed = getattr(self, "_last_global_speed", 1.0)
+        if sender is self.speed_spin or abs(new_speed - old_speed) > 1e-4:
+            for line in self.subtitle_lines:
+                if abs(float(getattr(line, "speed", old_speed)) - old_speed) <= 1e-4:
+                    line.speed = new_speed
+            self._last_global_speed = new_speed
         if not self.subtitle_lines:
             return
         self._line_audio_paths = []
         self._ready_preview_signature = None
+        voice_changed = sender not in (self.speed_spin, self.pitch_spin)
         for line in self.subtitle_lines:
-            line.voice = ""
-            line.speaker_id = ""
+            if voice_changed:
+                line.voice = ""
+                line.speaker_id = ""
             line.status = "Pending — voice settings changed"
         self._dubbed_audio_path = None
         self._exported_video_path = None
@@ -1056,7 +1754,7 @@ class SubtitlePage(QWidget):
     # ================================================================== #
     def on_export_video(self):
         dubbed_audio = getattr(self, "_dubbed_audio_path", None)
-        if not self.video_path or not (dubbed_audio or self.timeline.sound_clips or self.subtitle_lines):
+        if not self.video_path or not (dubbed_audio or self.timeline.sound_clips or self.subtitle_lines or self._overlay_kwargs()):
             self._warn("Import a video and add subtitles or audio before exporting.")
             return
         out_path, _ = QFileDialog.getSaveFileName(
@@ -1089,6 +1787,7 @@ class SubtitlePage(QWidget):
             **self._video_mask_kwargs(),
             **self._video_format_kwargs(),
             **self._timeline_mix_kwargs(),
+            **self._overlay_kwargs(),
         )
         self._run_task(
             fn, *([self.video_path, dubbed_audio, out_path] if dubbed_audio else [self.video_path, out_path]),
@@ -1097,6 +1796,10 @@ class SubtitlePage(QWidget):
         )
 
     def _on_export_video_done(self, final_path):
+        if any(b.enabled for b in self.motion_banners()):
+            self._baked_banner_paths.add(os.path.abspath(final_path))
+        else:
+            self._baked_banner_paths.discard(os.path.abspath(final_path))
         if self.timeline.sound_clips:
             self.timeline.audio_preview.mark_baked(final_path)
         if getattr(self, "_pending_export_has_captions", False):
@@ -1162,6 +1865,7 @@ class SubtitlePage(QWidget):
             self._update_subtitle_overlay(0)
             self._refresh_subtitle_table()
             self.log(f"Loaded {len(self.subtitle_lines)} subtitle lines from {path}")
+            self._set_task_progress(100, f"Loaded {len(self.subtitle_lines)} subtitles", state="done")
         except Exception as exc:
             QMessageBox.critical(self, "SRT Parse Error", str(exc))
 
@@ -1184,9 +1888,32 @@ class SubtitlePage(QWidget):
     def on_search_subtitles(self):
         query = self.search_box.text().strip().lower()
         for row in range(self.subtitle_table.rowCount()):
-            item = self.subtitle_table.item(row, 2)
-            match = query in (item.text().lower() if item else "")
-            self.subtitle_table.setRowHidden(row, bool(query) and not match)
+            texts = [self.subtitle_table.item(row, column) for column in (2, 3)]
+            match = not query or any(query in item.text().lower() for item in texts if item)
+            status_filter = self.status_filter.currentText()
+            ready = self._subtitle_is_ready(row)
+            needs_review = row < len(self.subtitle_lines) and bool(getattr(self.subtitle_lines[row], "review_status", ""))
+            if status_filter == "All Status":
+                status_match = True
+            elif status_filter == "Needs Review":
+                status_match = needs_review
+            else:
+                status_match = ready if status_filter == "Ready" else not ready
+            self.subtitle_table.setRowHidden(row, not (match and status_match))
+
+    def _subtitle_is_ready(self, row):
+        if row >= len(self.subtitle_lines):
+            return False
+        return self.subtitle_lines[row].keep_original_audio or self.subtitle_lines[row].status in {
+            "Generated", "Synchronized", "Ready"
+        }
+
+    def _update_subtitle_summary(self):
+        ready = sum(self._subtitle_is_ready(row) for row in range(len(self.subtitle_lines)))
+        count = len(self.subtitle_lines)
+        self.subtitle_summary.setText(f"{count} subtitles  |  {ready} Ready  ·  {count - ready} Pending")
+        if hasattr(self, "line_count_button"):
+            self.line_count_button.setText(f"☷  All lines · {count}")
 
     def on_replace_subtitles(self):
         find = self.search_box.text()
@@ -1250,7 +1977,10 @@ class SubtitlePage(QWidget):
             number_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             number_item.setToolTip(f"Subtitle ID: {line.index}")
             self.subtitle_table.setItem(row, 0, number_item)
-            timeline = f"{line.start:.1f}s - {line.end:.1f}s"
+            def timecode(seconds):
+                milliseconds = round(seconds * 1000)
+                return f"{milliseconds // 3600000:02d}:{milliseconds // 60000 % 60:02d}:{milliseconds // 1000 % 60:02d}.{milliseconds % 1000:03d}"
+            timeline = f"{timecode(line.start)} – {timecode(line.end)}"
             timeline_item = QTableWidgetItem(timeline)
             timeline_item.setFlags(timeline_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.subtitle_table.setItem(row, 1, timeline_item)
@@ -1263,14 +1993,17 @@ class SubtitlePage(QWidget):
             )
             self.subtitle_table.setItem(row, 2, source_item)
             khmer_item = QTableWidgetItem(line.khmer_text)
-            khmer_item.setToolTip(line.khmer_text)
+            tts_override = getattr(line, "tts_text", "")
+            khmer_item.setToolTip(
+                (f"{line.khmer_text}\n[TTS override]: {tts_override}" if tts_override else line.khmer_text)
+            )
             self.subtitle_table.setItem(row, 3, khmer_item)
             voice_item = QTableWidgetItem(line.voice)
             voice_item.setToolTip((f"{line.speaker_id}\n" if line.speaker_id else "")
                                   + "Double-click to choose this line's voice, or Default AI Voice.")
             self.subtitle_table.setItem(row, 4, voice_item)
             self.subtitle_table.setItem(row, 5, QTableWidgetItem(line.emotion))
-            self.subtitle_table.setItem(row, 6, QTableWidgetItem(f"{line.speed:.1f}x"))
+            self.subtitle_table.setItem(row, 6, QTableWidgetItem(f"{line.speed:.2f}x"))
 
             btn_gen = QPushButton("Generate")
             btn_gen.setEnabled(not line.keep_original_audio)
@@ -1283,16 +2016,34 @@ class SubtitlePage(QWidget):
             btn_gen.clicked.connect(lambda _, r=row: self._generate_single_line(r))
             self.subtitle_table.setCellWidget(row, 7, btn_gen)
 
-            status = "Original audio — no translation / AI voice" if line.keep_original_audio else line.status
+            if line.keep_original_audio:
+                status = "Original audio — no translation / AI voice"
+                status_tip = status
+            elif getattr(line, "review_status", "") == "too_fast":
+                status = f"⚠️ Fast ({line.status})"
+                status_tip = getattr(line, "review_note", "") or status
+            elif getattr(line, "review_status", ""):
+                status = f"⚠️ Review ({line.status})"
+                status_tip = getattr(line, "review_note", "") or status
+            else:
+                status = line.status
+                status_tip = status
             status_item = QTableWidgetItem(status)
-            status_item.setToolTip(status)
+            status_item.setToolTip(status_tip)
             self.subtitle_table.setItem(row, 8, status_item)
+            selection_item = QTableWidgetItem()
+            selection_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+            selection_item.setCheckState(Qt.CheckState.Unchecked)
+            selection_item.setToolTip("Select subtitle")
+            self.subtitle_table.setItem(row, 9, selection_item)
 
         self.subtitle_table.blockSignals(False)
         self.subtitle_table.resizeColumnToContents(7)
         self.subtitle_table.setColumnWidth(7, max(76, self.subtitle_table.columnWidth(7)))
         self.subtitle_table.resizeRowsToContents()
         self.timeline.set_subtitles(self.subtitle_lines)
+        self._update_subtitle_summary()
+        self.on_search_subtitles()
         source = self.player.source().toLocalFile()
         if isinstance(source, str) and source:
             self._show_dubbed_subtitles = os.path.abspath(source) not in self._burned_caption_paths
@@ -1302,6 +2053,8 @@ class SubtitlePage(QWidget):
 
     def _on_cell_edited(self, row, col):
         if row >= len(self.subtitle_lines):
+            return
+        if col == 9:
             return
         self._subtitle_row_resize_timer.start()
         item = self.subtitle_table.item(row, col)
@@ -1325,9 +2078,33 @@ class SubtitlePage(QWidget):
                 return
             self.subtitle_lines[row].voice = text
             self._invalidate_line_audio(row)
+        elif col == 6:
+            raw = text.strip().rstrip("x×").strip()
+            try:
+                val = float(raw)
+            except ValueError:
+                self._warn("Voice speed must be a number between 0.50× and 2.00×.")
+                self._refresh_subtitle_table()
+                return
+            if not 0.5 <= val <= 2.0:
+                self._warn("Voice speed must be between 0.50× and 2.00×.")
+                self._refresh_subtitle_table()
+                return
+            val = round(val, 2)
+            self.subtitle_lines[row].speed = val
+            self._invalidate_line_audio(row)
+            self.subtitle_table.blockSignals(True)
+            item.setText(f"{val:.2f}x")
+            self.subtitle_table.blockSignals(False)
         if col in (2, 3):
             self._invalidate_line_audio(row)
             self.timeline.canvas.update()
+        if col in (2, 3, 4, 6):
+            status_item = self.subtitle_table.item(row, 8)
+            if status_item:
+                status_item.setText("Original audio — no translation / AI voice" if self.subtitle_lines[row].keep_original_audio else "Pending")
+            self._update_subtitle_summary()
+            self.on_search_subtitles()
 
     def _invalidate_line_audio(self, row):
         paths = getattr(self, "_line_audio_paths", [])
@@ -1349,10 +2126,17 @@ class SubtitlePage(QWidget):
         if line.keep_original_audio:
             self.log(f"Subtitle {line.index}: keeping original audio; no AI voice needed.")
             return
-        text = line.khmer_text or line.source_text
+        term = load_project_terminology(getattr(self, "project_id", None))
+        raw_speech = (getattr(line, "tts_text", "") or "").strip() or line.khmer_text or line.source_text
+        if term.pronunciation_map and (getattr(line, "tts_text", "") or line.khmer_text):
+            text = apply_pronunciation_map(raw_speech, term.pronunciation_map)
+        else:
+            text = raw_speech
         from modules.voice_catalog import available_voices
         voice_label = line.voice if line.voice in available_voices() else self.voice_combo.currentText()
-        speed = self.speed_spin.value()
+        global_speed = self.speed_spin.value()
+        speed = (float(line.speed) if (isinstance(getattr(line, "speed", None), (int, float)) and 0.5 <= line.speed <= 2.0)
+                 else global_speed)
         pitch = self.pitch_spin.value()
 
         if self.chk_auto_detect_speaker.isChecked() and not line.speaker_id:
@@ -1387,12 +2171,203 @@ class SubtitlePage(QWidget):
         self._preview_video_path = None
         self.subtitle_lines[row].status = "Generated"
         self.subtitle_lines[row].voice = result.voice
+        if isinstance(getattr(result, "speed", None), (int, float)) and 0.5 <= result.speed <= 2.0:
+            self.subtitle_lines[row].speed = round(float(result.speed), 2)
         if result.speaker_id:
             self.subtitle_lines[row].speaker_id = result.speaker_id
+        term = load_project_terminology(getattr(self, "project_id", None))
+        audit_subtitle_lines(
+            self.subtitle_lines,
+            glossary=term.glossary,
+            audio_paths=self._line_audio_paths,
+            max_tempo=term.safe_max_tempo,
+        )
         self._refresh_subtitle_table()
-        self.subtitle_table.setItem(row, 8, QTableWidgetItem("Generated"))
         self.log(f"Line {row + 1} voice generated: {result.file_path}")
         self._auto_merge_if_ready()
+
+    def on_edit_terminology(self):
+        from ui.terminology_dialog import TerminologyDialog
+
+        term = load_project_terminology(getattr(self, "project_id", None))
+
+        def _extract():
+            if not self.subtitle_lines or self.translator is None:
+                return {}
+            src_lang = Translator.normalize_source_lang(self.detected_language or "auto")
+            return self.translator.extract_glossary(
+                [l.source_text for l in self.subtitle_lines if not getattr(l, "keep_original_audio", False)],
+                source_lang,
+            )
+
+        dlg = TerminologyDialog(term, extract_fn=_extract, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            updated = dlg.result_terminology()
+            save_project_terminology(getattr(self, "project_id", None), updated)
+            audit_subtitle_lines(
+                self.subtitle_lines,
+                glossary=updated.glossary,
+                audio_paths=getattr(self, "_line_audio_paths", None),
+                max_tempo=updated.safe_max_tempo,
+            )
+            self._refresh_subtitle_table()
+            self.log(
+                f"Saved project terminology ({len(updated.glossary)} glossary, "
+                f"{len(updated.pronunciation_map)} TTS pronunciation rules, max tempo {updated.safe_max_tempo:.2f}×)."
+            )
+
+    def on_edit_line_tts_text(self):
+        row = self.subtitle_table.currentRow()
+        if row < 0 or row >= len(self.subtitle_lines):
+            self._warn("Select a subtitle row first.")
+            return
+        line = self.subtitle_lines[row]
+        current = getattr(line, "tts_text", "") or line.khmer_text or line.source_text
+        text, ok = QInputDialog.getText(
+            self,
+            f"TTS Pronunciation Override (Row {line.index})",
+            f"Subtitle displayed:\n{line.khmer_text}\n\nSpoken TTS text (leave blank to use subtitle):",
+            text=getattr(line, "tts_text", "") or current,
+        )
+        if not ok:
+            return
+        cleaned = text.strip()
+        line.tts_text = "" if cleaned == line.khmer_text.strip() else cleaned
+        self._invalidate_line_audio(row)
+        self._refresh_subtitle_table()
+        self.log(f"Updated TTS pronunciation text for row {line.index}.")
+
+    def on_auto_fit_subtitles(self):
+        if not self.subtitle_lines or not getattr(self, "_line_audio_paths", None):
+            self._warn("Generate voices first before auto-fitting fast lines.")
+            return
+        term = load_project_terminology(getattr(self, "project_id", None))
+        voice_label = self.voice_combo.currentText()
+        speed = self.speed_spin.value()
+        pitch = self.pitch_spin.value()
+        from modules.voice_catalog import available_voices
+        voices = available_voices()
+        voice_labels = [l.voice if l.voice in voices else voice_label for l in self.subtitle_lines]
+        self._run_task(
+            auto_fit_subtitles,
+            self.subtitle_lines,
+            self._line_audio_paths,
+            self.translator,
+            self.tts_engine,
+            voice_label,
+            speed,
+            pitch,
+            glossary=term.glossary,
+            pronunciation_map=term.pronunciation_map,
+            max_tempo=term.safe_max_tempo,
+            voice_labels=voice_labels,
+            on_done=self._on_auto_fit_done,
+            busy_text=f"Auto-fitting fast subtitles (≤ {term.safe_max_tempo:.2f}×)…",
+        )
+
+    def _on_auto_fit_done(self, result):
+        shortened, remaining = result
+        self._dubbed_audio_path = None
+        self._exported_video_path = None
+        self._preview_video_path = None
+        self._refresh_subtitle_table()
+        msg = f"Auto-fit complete: shortened {len(shortened)} line(s)."
+        if remaining:
+            msg += f" {len(remaining)} line(s) still need human review."
+        self.log(msg)
+        QMessageBox.information(self, "Auto-Fit Subtitles", msg)
+
+    def _set_sync_tempo_limit(self, value: str):
+        db.set_setting("max_sync_tempo", value)
+        label = f"{value}× (strict)" if value else "Auto (fit automatically)"
+        self.log(f"Subtitle sync tempo limit set to: {label}")
+
+    # ================================================================== #
+    # Toolbar 0–100% progress gauge & worker helpers
+    # ================================================================== #
+    def _estimate_media_duration(self) -> float:
+        duration_ms = self.player.duration() if hasattr(self, "player") else 0
+        if isinstance(duration_ms, (int, float)) and duration_ms > 0:
+            return float(duration_ms) / 1000.0
+        if self.subtitle_lines:
+            max_end = max(
+                (float(line.end) for line in self.subtitle_lines if isinstance(getattr(line, "end", None), (int, float))),
+                default=0.0,
+            )
+            if max_end > 0:
+                return max_end
+        if self.video_path and os.path.isfile(self.video_path):
+            try:
+                dur = self.video_proc.get_duration(self.video_path)
+                if isinstance(dur, (int, float)) and dur > 0:
+                    return float(dur)
+            except Exception:
+                pass
+        return 0.0
+
+    def _set_task_progress(self, percent: int, status: str = "", state: str = "active"):
+        pct = max(0, min(100, int(percent)))
+        self._task_progress_percent = pct
+        if hasattr(self, "task_progress_bar"):
+            self.task_progress_bar.setValue(pct)
+            if self.task_progress_bar.property("progressState") != state:
+                self.task_progress_bar.setProperty("progressState", state)
+                self.task_progress_bar.style().unpolish(self.task_progress_bar)
+                self.task_progress_bar.style().polish(self.task_progress_bar)
+        if hasattr(self, "task_progress_label"):
+            self.task_progress_label.setText(f"{pct}%")
+        if status and hasattr(self, "task_progress_status"):
+            clean = status.strip().splitlines()[0]
+            self.task_progress_status.setText(clean[:72])
+            self.task_progress_status.setToolTip(clean)
+
+    def _parse_progress_percent(self, message: str) -> int | None:
+        if not message:
+            return None
+        lowered = message.lower()
+
+        pct_match = re.search(r"(\d{1,3})\s*%", message)
+        if pct_match:
+            return max(0, min(99, int(pct_match.group(1))))
+
+        if "retry" not in lowered and "attempt" not in lowered:
+            ratios = []
+            for match in re.finditer(r"(?:\(|^|\s)(\d+)\s*/\s*(\d+)(?:\)|\s|$|:)", message):
+                done = int(match.group(1))
+                total = int(match.group(2))
+                if total > 1 and 0 <= done <= total:
+                    ratios.append(done / total)
+            if ratios:
+                return max(1, min(98, int(round(ratios[-1] * 96))))
+
+        ts_match = re.match(r"^\[\s*\d+(?:\.\d+)?\s*-\s*(\d+(?:\.\d+)?)s?\]", message.strip())
+        if ts_match and self._task_duration_hint > 0:
+            ratio = min(1.0, float(ts_match.group(1)) / self._task_duration_hint)
+            return max(15, min(96, 15 + int(round(ratio * 80))))
+
+        ffmpeg_match = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", message)
+        if ffmpeg_match and self._task_duration_hint > 0:
+            elapsed = (
+                int(ffmpeg_match.group(1)) * 3600
+                + int(ffmpeg_match.group(2)) * 60
+                + float(ffmpeg_match.group(3))
+            )
+            ratio = min(1.0, elapsed / self._task_duration_hint)
+            return max(10, min(97, 10 + int(round(ratio * 86))))
+
+        if "loading" in lowered:
+            return 10
+        if any(word in lowered for word in ("extracting", "separating", "transcribing", "translating", "generating", "detecting")):
+            return 15
+        if any(word in lowered for word in ("synchronizing", "merging", "burning", "encoding", "rendering", "exporting", "joining")):
+            return 55
+        return None
+
+    def _on_worker_progress(self, message: str):
+        self.log(message)
+        parsed = self._parse_progress_percent(message)
+        next_pct = max(self._task_progress_percent, parsed) if parsed is not None else self._task_progress_percent
+        self._set_task_progress(next_pct, message, state="active")
 
     # ================================================================== #
     # Generic background task runner
@@ -1400,6 +2375,8 @@ class SubtitlePage(QWidget):
     def _run_task(self, fn, *args, on_done, busy_text="Working...", extra_kwargs=None):
         self.video_proc.last_sync_issues = {}
         self._set_toolbar_enabled(False)
+        self._task_duration_hint = self._estimate_media_duration()
+        self._set_task_progress(5, busy_text, state="active")
         self.log(busy_text)
         if extra_kwargs:
             import functools
@@ -1407,7 +2384,7 @@ class SubtitlePage(QWidget):
         worker = Worker(fn, *args)
         self._worker = worker
         outcome = {}
-        worker.progress.connect(self.log)
+        worker.progress.connect(self._on_worker_progress)
         worker.finished_ok.connect(lambda result: outcome.update(result=result))
         worker.failed.connect(lambda error: outcome.update(error=error))
         # Start the next pipeline stage only after this QThread has stopped.
@@ -1427,10 +2404,12 @@ class SubtitlePage(QWidget):
 
     def _task_finished(self, on_done, result):
         self._set_toolbar_enabled(True)
+        self._set_task_progress(100, "Completed", state="done")
         on_done(result)
 
     def _task_failed(self, error_msg):
         self._set_toolbar_enabled(True)
+        self._set_task_progress(self._task_progress_percent, "Failed", state="error")
         issues = getattr(self.video_proc, "last_sync_issues", {})
         if isinstance(issues, dict) and issues:
             for row, message in issues.items():
@@ -1456,6 +2435,11 @@ class SubtitlePage(QWidget):
         dialog.exec()
 
     def _set_toolbar_enabled(self, enabled: bool):
+        self.btn_generate_all.setEnabled(enabled)
+        self.btn_editor_translate.setEnabled(enabled)
+        self.editor_menu.setEnabled(enabled)
+        self.voice_settings_panel.setEnabled(enabled)
+        self.background_settings_panel.setEnabled(enabled)
         self.timeline.toolbar.setEnabled(enabled)
         self.timeline.canvas.setEnabled(enabled)
         self.btn_export_masked_copy.setEnabled(enabled)
@@ -1473,6 +2457,10 @@ class SubtitlePage(QWidget):
         for control in (self.video_format_picker, self.btn_preview_format, self.btn_export_format):
             control.setEnabled(enabled)
         self.video_fit_combo.setEnabled(enabled and self.video_format_picker.video_size is not None)
+        for attr in ("text_motion_panel", "product_promo_panel", "banner_panel", "btn_add_subtitle", "btn_media_add",
+                     "btn_source_original", "btn_source_dubbed"):
+            if hasattr(self, attr):
+                getattr(self, attr).setEnabled(enabled)
         for b in (self.btn_import, self.btn_extract_audio, self.btn_transcribe, self.btn_translate,
                   self.btn_translate_gemini,
                   self.btn_generate_voice, self.btn_merge_audio, self.btn_preview_dub,

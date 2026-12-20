@@ -24,6 +24,34 @@ def _width(text):
                2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
 
 
+def _is_cjk(char):
+    return "\u2e80" <= char <= "\u9fff" or "\uf900" <= char <= "\ufaff"
+
+
+def merge_fragmented_cues(cues):
+    """Join adjacent short fragments without crossing sentences or pauses.
+
+    Whisper can return a separate segment for just a few Chinese characters.
+    Keep their real outer word boundaries, text, and the usual cue limits.
+    """
+    merged = []
+    for start, end, text in cues:
+        if merged:
+            prev_start, prev_end, prev_text = merged[-1]
+            # Chinese/Japanese characters do not need an inserted word space.
+            separator = "" if _is_cjk(prev_text[-1]) or _is_cjk(text[0]) else " "
+            joined = prev_text + separator + text
+            if (0 <= start - prev_end <= 0.3
+                    and min(prev_end - prev_start, end - start) < 1.2
+                    and end - prev_start <= MAX_CUE_SECONDS
+                    and _width(joined) <= MAX_CUE_WIDTH
+                    and not _SENTENCE_END.search(prev_text)):
+                merged[-1] = (prev_start, end, joined)
+                continue
+        merged.append((start, end, text))
+    return merged
+
+
 def phrase_cues(text, start, end, words):
     """Return (start, end, text) cues at punctuation, pauses and word boundaries.
 

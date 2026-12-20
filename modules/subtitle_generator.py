@@ -32,6 +32,10 @@ class SubtitleLine:
     status: str = "Pending"
     speaker_id: str = ""
     keep_original_audio: bool = False
+    tts_text: str = ""
+    review_status: str = ""
+    review_note: str = ""
+    measured_duration: float = 0.0
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -57,8 +61,15 @@ class SubtitleGenerator:
     # ------------------------------------------------------------------ #
     def from_segments(self, segments: List[Segment]) -> List[SubtitleLine]:
         return [
-            SubtitleLine(index=i + 1, start=s.start, end=s.end, source_text=s.text,
-                         keep_original_audio=is_sound_cue(s.text))
+            SubtitleLine(
+                index=i + 1,
+                start=s.start,
+                end=s.end,
+                source_text=s.text,
+                keep_original_audio=is_sound_cue(s.text),
+                review_status=("asr_uncertain" if getattr(s, "low_confidence", False) else ""),
+                review_note=getattr(s, "confidence_note", ""),
+            )
             for i, s in enumerate(segments)
         ]
 

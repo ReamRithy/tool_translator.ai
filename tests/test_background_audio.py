@@ -268,6 +268,41 @@ class BackgroundAudioTests(unittest.TestCase):
                                                       original_audio_ranges=ranges)
         self.assertEqual(output.read_bytes(), b"previous")
 
+    def test_separator_retries_in_safe_single_thread_mode_on_child_crash(self):
+        failed_child = Mock()
+        failed_child.stdout = iter(["Background AI: loading separation model…\n", "0%| | 0.0/141.75\n"])
+        failed_child.wait.return_value = -1073741819
+
+        def recover(*_args, **kwargs):
+            self.assertEqual(kwargs["env"]["OMP_NUM_THREADS"], "1")
+            self.assertEqual(kwargs["env"]["KHMER_DEMUCS_FORCE_CPU"], "1")
+            shutil.copy2(self.background, self.root / "recovered_bg.wav")
+            ok_child = Mock()
+            ok_child.stdout = iter(["Background AI: chunk complete\n"])
+            ok_child.wait.return_value = 0
+            ctx = Mock()
+            ctx.__enter__ = Mock(return_value=ok_child)
+            ctx.__exit__ = Mock(return_value=False)
+            return ctx
+
+        first_ctx = Mock()
+        first_ctx.__enter__ = Mock(return_value=failed_child)
+        first_ctx.__exit__ = Mock(return_value=False)
+        out_path = self.root / "recovered_bg.wav"
+        calls = 0
+
+        def fake_popen(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return first_ctx
+            return recover(*args, **kwargs)
+
+        with patch("modules.background_audio.subprocess.Popen", side_effect=fake_popen) as popen:
+            _run_separator(self.source, out_path, None)
+        self.assertEqual(popen.call_count, 2)
+        self.assertTrue(out_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

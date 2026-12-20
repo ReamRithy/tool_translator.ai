@@ -10,8 +10,15 @@ from PyQt6.QtWidgets import QWidget
 
 
 class TimelineCanvas(QWidget):
-    TRACK_LEFT = 202
-    SOUND_TOP = 190
+    TRACK_LEFT = 138
+    VIDEO_TOP = 24
+    ORIGINAL_TOP = 50
+    SUBTITLE_TOP = 74
+    VOICE_TOP = 98
+    MOTION_TOP = 122
+    BANNER_TOP = 146
+    PROMO_TOP = 170
+    SOUND_TOP = 196
 
     def __init__(self, timeline):
         super().__init__(timeline)
@@ -20,13 +27,14 @@ class TimelineCanvas(QWidget):
         self.setAcceptDrops(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName("Timeline: drag clips to move; drag their edges to trim; drop audio to add sound effects")
+        self.setToolTip("Alt + drag a Motion Banner to copy it. Drag its edges to trim. Ctrl+Z / Ctrl+Y to undo / redo.")
         self.drag = None
         self.seek_drag = False
         self.update_height()
 
     def update_height(self):
         tracks = max((clip.track + 1 for clip in self.timeline.sound_clips), default=0)
-        self.setFixedHeight(self.SOUND_TOP + tracks * 44 if tracks else 188)
+        self.setFixedHeight(self.SOUND_TOP + tracks * 44 if tracks else self.SOUND_TOP)
 
     def scale(self):
         available = max(1, self.width() - self.TRACK_LEFT - 8)
@@ -45,7 +53,17 @@ class TimelineCanvas(QWidget):
                       max(3, clip.duration * self.scale()), 36)
 
     def subtitle_rect(self, line):
-        return QRectF(self.x_at(line.start * 1000), 103, max(3, (line.end - line.start) * self.scale()), 36)
+        return QRectF(self.x_at(line.start * 1000), self.SUBTITLE_TOP,
+                      max(3, (line.end - line.start) * self.scale()), 22)
+
+    def motion_rect(self, cfg):
+        return QRectF(self.x_at(cfg.start * 1000), self.MOTION_TOP, max(6, (cfg.end - cfg.start) * self.scale()), 22)
+
+    def promo_rect(self, cfg):
+        return QRectF(self.x_at(cfg.start * 1000), self.PROMO_TOP, max(6, (cfg.end - cfg.start) * self.scale()), 22)
+
+    def banner_rect(self, cfg):
+        return QRectF(self.x_at(cfg.start * 1000), self.BANNER_TOP, max(6, (cfg.end - cfg.start) * self.scale()), 22)
 
     def _clip(self, p, rect, color, title="", waveform=None, source_in=0, source_out=1, selected=False):
         p.save()
@@ -75,94 +93,95 @@ class TimelineCanvas(QWidget):
         t = self.timeline
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bg = "#0d1422" if t.dark else "#f5f8fd"
-        lane = "#141d2e" if t.dark else "#e7eef8"
-        text = "#c4c6d4" if t.dark else "#536780"
+        bg = "#0d1116" if t.dark else "#f5f8fd"
+        lane = "#11171c" if t.dark else "#e7eef8"
+        text = "#efeff4" if t.dark else "#536780"
         p.fillRect(self.rect(), QColor(bg))
-        font = QFont("Arial")
-        font.setStyleName("Narrow")
-        font.setPixelSize(14)
+        font = QFont("Segoe UI")
+        font.setPixelSize(11)
         p.setFont(font)
-        rows = [(33, 64, "", "video", "#a9b3c7"),
-                (103, 36, "Khmer Subtitles", "captions", "#d6b653"),
-                (146, 36, "AI Dubbed Voice", "mic", "#b372e9")]
+        rows = [(self.VIDEO_TOP, 24, "Video", "video", "#eeebff"),
+                (self.ORIGINAL_TOP, 22, "Original Audio", "wave", "#00dcc4"),
+                (self.SUBTITLE_TOP, 22, "Khmer Subtitles", "text", "#f5d52e"),
+                (self.VOICE_TOP, 22, "AI Dubbed Voice", "mic", "#c194ff"),
+                (self.MOTION_TOP, 22, "Moving Text", "motion", "#8b6fff"),
+                (self.BANNER_TOP, 22, "Motion Banner", "motion", "#ac4fff"),
+                (self.PROMO_TOP, 22, "Logo", "image", "#d89228")]
         tracks = max((clip.track + 1 for clip in t.sound_clips), default=0)
         for track in range(tracks):
             rows.append((self.SOUND_TOP + track * 44, 36, f"Sound Effects {track + 1}", "music", "#4dd8c4"))
         for y, height, label, icon, accent in rows:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(lane))
-            p.drawRoundedRect(QRectF(5, y, 190, height), 5, 5)
-            p.drawRoundedRect(QRectF(self.TRACK_LEFT, y, self.width() - self.TRACK_LEFT - 4, height), 5, 5)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#7d869a"))
-            for dx in (0, 4):
-                for dy in (-4, 0, 4):
-                    p.drawEllipse(QRectF(16 + dx, y + height / 2 + dy, 1.6, 1.6))
-            timeline_icon(icon, accent).paint(p, 40, y + height // 2 - 8, 16, 16)
-            if label:
-                timeline_icon("speaker", accent).paint(p, 65, y + height // 2 - 7, 14, 14)
-                p.setPen(QColor(text))
-                p.drawText(QRectF(92, y, 100, height), Qt.AlignmentFlag.AlignVCenter, label)
-        cover = QRectF(91, 36, 98, 55)
-        p.setBrush(QColor("#29384b" if t.dark else "#d6e4f2"))
-        p.setPen(QPen(QColor("#4e6576"), 1))
-        p.drawRoundedRect(cover, 6, 6)
-        if not t.filmstrip.isNull():
-            p.save()
-            p.setClipRect(cover.adjusted(2, 2, -2, -2), Qt.ClipOperation.IntersectClip)
-            p.drawPixmap(cover, t.filmstrip, QRectF(0, 0, t.filmstrip.width() / 16, t.filmstrip.height()))
-            p.fillRect(cover, QColor(0, 0, 0, 70))
-            p.restore()
-        timeline_icon("eraser", "#e5eced").paint(p, 133, 43, 16, 16)
-        p.setPen(QColor("#e9ebef"))
-        p.drawText(QRectF(91, 66, 98, 22), Qt.AlignmentFlag.AlignCenter, "Cover")
-
+            p.setPen(QPen(QColor("#292e3d" if t.dark else "#d8e0ec"), 1))
+            p.drawLine(5, y - 3, self.width() - 5, y - 3)
+            p.fillRect(QRectF(self.TRACK_LEFT, y, self.width() - self.TRACK_LEFT - 4, height), QColor(lane))
+            timeline_icon(icon, accent).paint(p, 8, y + height // 2 - 8, 16, 16)
+            timeline_icon("eye", "#e9e8f1").paint(p, self.TRACK_LEFT - 23, y + height // 2 - 7, 16, 14)
+            p.setPen(QColor(text))
+            p.drawText(QRectF(30, y, self.TRACK_LEFT - 55, height), Qt.AlignmentFlag.AlignVCenter, label)
         p.save()
         p.setClipRect(QRectF(self.TRACK_LEFT, 0, self.width(), self.height()))
         pixels = self.scale()
-        raw_step = 180 / pixels
+        raw_step = 55 / pixels
         magnitude = 10 ** math.floor(math.log10(max(.001, raw_step)))
         step = next(n * magnitude for n in (1, 2, 5, 10) if n * magnitude >= raw_step)
         start = max(0, int(t.scroll.value() / pixels / step))
         end = int((t.scroll.value() + self.width()) / pixels / step) + 1
         p.setPen(QColor("#7a8297" if t.dark else "#7185a0"))
-        font.setPixelSize(12)
+        font.setPixelSize(10)
         p.setFont(font)
         for tick in range(start * 5, end * 5):
             seconds = tick * step / 5
             x = self.x_at(seconds * 1000)
-            p.drawLine(int(x), 26, int(x), 33 if tick % 5 == 0 else 30)
+            p.drawLine(int(x), 19, int(x), 24 if tick % 5 == 0 else 22)
             if tick % 5 == 0:
                 label = f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
-                p.drawText(QRectF(x + 2, 0, 75, 23), label)
+                p.drawText(QRectF(x - 15, 1, 60, 18), label)
         duration = t.media_duration()
         if duration:
             left, right = self.x_at(0), self.x_at(duration)
-            clip = QRectF(left, 33, max(2, right - left), 64)
+            clip = QRectF(left, self.VIDEO_TOP, max(2, right - left), 24)
             self._clip(p, clip, "#25e0d1")
             p.save()
             p.setClipRect(clip.adjusted(3, 3, -3, -3), Qt.ClipOperation.IntersectClip)
             if not t.filmstrip.isNull() and t.show_video.isChecked():
-                p.drawPixmap(QRectF(left + 3, 38, max(1, clip.width() - 6), 33),
+                p.drawPixmap(QRectF(left + 1, self.VIDEO_TOP + 1, max(1, clip.width() - 2), 22),
                              t.filmstrip, QRectF(t.filmstrip.rect()))
-            if not t.waveform.isNull() and t.show_wave.isChecked():
-                p.drawPixmap(QRectF(left + 3, 75, max(1, clip.width() - 6), 18),
-                             t.waveform, QRectF(t.waveform.rect()))
-            p.fillRect(QRectF(left + 3, 35, min(190, clip.width()), 18), QColor(12, 58, 70, 190))
-            p.setPen(QColor("#defafa"))
-            p.drawText(QRectF(left + 8, 35, max(0, clip.width() - 10), 18),
-                       os.path.basename(t.page.video_path or t.player.source().fileName()))
             p.restore()
+            if not t.waveform.isNull() and t.show_wave.isChecked():
+                p.drawPixmap(QRectF(left + 1, self.ORIGINAL_TOP, max(1, clip.width() - 2), 22),
+                             t.waveform, QRectF(t.waveform.rect()))
         for row, line in enumerate(t.subtitles):
             selected = t.selection == ("subtitle", row)
-            self._clip(p, self.subtitle_rect(line), "#dfb94f", selected=selected)
+            self._clip(p, self.subtitle_rect(line), "#dfb94f", title=line.khmer_text or line.source_text, selected=selected)
             paths = getattr(t.page, "_line_audio_paths", [])
             if row < len(paths) and paths[row]:
                 rect = self.subtitle_rect(line)
-                rect.moveTop(146)
+                rect.moveTop(self.VOICE_TOP)
                 self._clip(p, rect, "#b35cdd", waveform=t.sound_waves.get(paths[row]) if t.show_wave.isChecked() else None,
                            selected=t.selection == ("voice", row))
+        motion_cfg = t.page.current_text_motion() if hasattr(t.page, "current_text_motion") else None
+        if motion_cfg and (motion_cfg.enabled or motion_cfg.text):
+            self._clip(
+                p,
+                self.motion_rect(motion_cfg),
+                "#7b5cff" if motion_cfg.enabled else "#4e4675",
+                title=f"T→  {motion_cfg.text or 'សូមស្វាគមន៍'}",
+                selected=t.selection == ("motion", 0),
+            )
+        for key, cfg in enumerate(t.page.motion_banners()):
+            if cfg.enabled:
+                self._clip(p, self.banner_rect(cfg), "#a03dff", title="◆  " + cfg.title,
+                           selected=t.selection == ("banner", key))
+        promo_cfg = t.page.current_product_promo() if hasattr(t.page, "current_product_promo") else None
+        if promo_cfg and (promo_cfg.enabled or promo_cfg.image_path):
+            logo_label = os.path.basename(promo_cfg.image_path) if promo_cfg.image_path else "Logo"
+            self._clip(
+                p,
+                self.promo_rect(promo_cfg),
+                "#d89228" if promo_cfg.enabled else "#695432",
+                title=logo_label,
+                selected=t.selection == ("promo", 0),
+            )
         for clip in t.sound_clips:
             title = os.path.basename(clip.source)
             if clip.muted:
@@ -178,12 +197,18 @@ class TimelineCanvas(QWidget):
                     inner = edge + fade * pixels * (1 if leading else -1)
                     p.drawLine(QPointF(edge, rect.bottom() - 3), QPointF(inner, rect.top() + 4))
         x = self.x_at(t.player.position())
-        p.setPen(QPen(QColor("#f0f8ff"), 1.3))
-        p.drawLine(int(x), 17, int(x), self.height())
+        p.setPen(QPen(QColor("#ab55ff"), 1.3))
+        p.drawLine(int(x), 30, int(x), self.height())
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#f0f8ff"))
-        p.drawPolygon(QPolygonF([QPointF(x - 5, 1), QPointF(x + 5, 1), QPointF(x + 5, 17),
-                                QPointF(x, 25), QPointF(x - 5, 17)]))
+        p.setBrush(QColor("#ab55ff"))
+        p.drawPolygon(QPolygonF([QPointF(x - 7, 26), QPointF(x + 7, 26), QPointF(x, 38)]))
+        p.setBrush(QColor("#7911df"))
+        badge = QRectF(x - 38, 1, 76, 20)
+        p.drawRoundedRect(badge, 5, 5)
+        p.setPen(QColor("#ffffff"))
+        font.setPixelSize(11)
+        p.setFont(font)
+        p.drawText(badge, Qt.AlignmentFlag.AlignCenter, t.clock.text())
         p.restore()
 
     def hit(self, point):
@@ -197,12 +222,30 @@ class TimelineCanvas(QWidget):
         for row, line in enumerate(self.timeline.subtitles):
             rect = self.subtitle_rect(line)
             kind = "subtitle"
-            if 146 <= point.y() <= 182:
-                rect.moveTop(146)
+            if self.VOICE_TOP <= point.y() <= self.VOICE_TOP + 22:
+                rect.moveTop(self.VOICE_TOP)
                 kind = "voice"
             if rect.contains(point):
                 edge = "left" if point.x() - rect.left() < 7 else "right" if rect.right() - point.x() < 7 else "move"
                 return kind, row, edge
+        motion_cfg = self.timeline.page.current_text_motion() if hasattr(self.timeline.page, "current_text_motion") else None
+        if motion_cfg and (motion_cfg.enabled or motion_cfg.text):
+            rect = self.motion_rect(motion_cfg)
+            if rect.contains(point):
+                edge = "left" if point.x() - rect.left() < 7 else "right" if rect.right() - point.x() < 7 else "move"
+                return "motion", 0, edge
+        for key, cfg in reversed(list(enumerate(self.timeline.page.motion_banners()))):
+            if cfg.enabled:
+                rect = self.banner_rect(cfg)
+                if rect.contains(point):
+                    edge = "left" if point.x() - rect.left() < 7 else "right" if rect.right() - point.x() < 7 else "move"
+                    return "banner", key, edge
+        promo_cfg = self.timeline.page.current_product_promo() if hasattr(self.timeline.page, "current_product_promo") else None
+        if promo_cfg and (promo_cfg.enabled or promo_cfg.image_path):
+            rect = self.promo_rect(promo_cfg)
+            if rect.contains(point):
+                edge = "left" if point.x() - rect.left() < 7 else "right" if rect.right() - point.x() < 7 else "move"
+                return "promo", 0, edge
         return None
 
     def seek(self, point):
@@ -215,7 +258,8 @@ class TimelineCanvas(QWidget):
             if hit:
                 kind, key, edge = hit
                 self.timeline.selection = (kind, key)
-                self.drag = {"hit": hit, "x": event.position().x(), "before": self.timeline.snapshot()}
+                self.drag = {"hit": hit, "x": event.position().x(), "before": self.timeline.snapshot(),
+                             "copy_pending": kind == "banner" and edge == "move" and bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)}
                 self.update()
             elif event.position().x() >= self.TRACK_LEFT:
                 self.timeline.selection = None
@@ -225,6 +269,15 @@ class TimelineCanvas(QWidget):
 
     def mouseMoveEvent(self, event):
         if self.drag and event.buttons() & Qt.MouseButton.LeftButton:
+            if self.drag.get("copy_pending"):
+                if abs(event.position().x() - self.drag["x"]) < 4:
+                    return
+                key = self.drag["hit"][1]
+                self.drag["banner_original"] = self.timeline.page.motion_banners()[key].to_dict()
+                copied = self.timeline.page.duplicate_banner(key)
+                self.drag["hit"] = ("banner", copied, "move")
+                self.timeline.selection = ("banner", copied)
+                self.drag["copy_pending"] = False
             delta = (event.position().x() - self.drag["x"]) / self.scale()
             track = max(0, min(15, int((event.position().y() - self.SOUND_TOP) // 44)))
             self.timeline.drag_edit(self.drag, delta, track, bool(event.modifiers() & Qt.KeyboardModifier.AltModifier))

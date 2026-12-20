@@ -11,7 +11,7 @@ import wave
 
 import numpy as np
 
-from modules.seed_voice import SeedVoiceCloner
+from modules.seed_voice import SeedVoiceCloner, performance_options, conversion_cache_identity, worker_python
 from modules.voice_cloning import VoiceCloningError, write_wav
 from modules.text_to_speech import VoiceCloneEngine, TextToSpeech, TextToSpeechError
 from modules.voice_catalog import available_voices, profile_label
@@ -81,6 +81,28 @@ class SeedVoiceTests(unittest.TestCase):
                     self.assertEqual(audio.getnframes(), 24000 * 8)
             start.assert_called_once()
         self.assertEqual(list(self.root.glob("seed_result_*")), [])
+
+    def test_speed_mode_is_sent_to_worker_and_has_a_distinct_cache_identity(self):
+        database = Mock()
+        database.get_setting.return_value = "fast"
+        with patch("modules.database_manager.db", database):
+            self.assertEqual(performance_options(), {"mode": "fast", "diffusion_steps": 8, "reference_seconds": 6})
+            first = conversion_cache_identity()
+            database.get_setting.return_value = "quality"
+            self.assertEqual(performance_options()["diffusion_steps"], 25)
+            self.assertNotEqual(conversion_cache_identity(), first)
+            database.get_setting.return_value = "invalid"
+            self.assertEqual(performance_options()["mode"], "fast")
+
+    def test_cuda_runtime_is_selected_only_after_successful_setup_marker(self):
+        import os, sys
+        python = self.root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir(parents=True)
+        python.touch()
+        with patch("modules.seed_voice.CUDA_RUNTIME", self.root):
+            self.assertEqual(worker_python(), sys.executable)
+            (self.root / "ready.json").write_text('{}')
+            self.assertEqual(worker_python(), str(python))
 
     def test_model_failure_keeps_previous_output_and_never_substitutes_a_voice(self):
         output = self.root / "previous.wav"
@@ -186,6 +208,60 @@ class ReferencePromptTests(unittest.TestCase):
         for samples in (np.array([], dtype=np.float32), np.array([float("nan")], dtype=np.float32)):
             with self.assertRaises(ValueError):
                 speech_chunks(samples, 16000)
+
+
+class ReferenceFeatureCacheTests(unittest.TestCase):
+    def test_repeated_reference_features_are_reused_across_different_source_paths(self):
+        from scripts.seed_feature_cache import TensorFunctionCache
+        function = Mock(side_effect=lambda values, scale=1: values * scale)
+        cache = TensorFunctionCache(function)
+        reference = np.arange(8, dtype=np.float32)
+        for source in (np.ones(8, np.float32), np.full(8, 2, np.float32), np.full(8, 3, np.float32)):
+            np.testing.assert_array_equal(cache(source, scale=2), source * 2)
+            np.testing.assert_array_equal(cache(reference.copy(), scale=2), reference * 2)
+        self.assertEqual(function.call_count, 4)  # Three sources, one reference.
+        self.assertEqual(cache.hits, 2)
+        self.assertLessEqual(len(cache.values), 2)
+        cache(reference, scale=3)
+        self.assertEqual(function.call_count, 5)
+
+    def test_fast_whisper_window_matches_positions_and_restores_quality_model_even_on_error(self):
+        from types import SimpleNamespace
+        import torch
+        from scripts.seed_feature_cache import short_whisper_semantic
+
+        class Encoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(max_source_positions=1500)
+                self.embed_positions = torch.nn.Embedding(1500, 4)
+                self.dtype = torch.float32
+                self.fail = False
+                self.frames = []
+            def forward(self, features, **kwargs):
+                self.frames.append(features.size(-1))
+                assert features.size(-1) == self.config.max_source_positions * 2
+                if self.fail:
+                    raise RuntimeError("test failure")
+                return SimpleNamespace(last_hidden_state=torch.ones(1, self.config.max_source_positions, 4))
+
+        whisper_model = SimpleNamespace(encoder=Encoder())
+        whisper_feature_extractor = lambda *a, **kw: SimpleNamespace(input_features=torch.zeros(1, 80, 3000))
+        def original(waves):
+            return whisper_model.encoder(whisper_feature_extractor().input_features).last_hidden_state
+        encoder = whisper_model.encoder
+        embedding = encoder.embed_positions
+        encode = short_whisper_semantic(original)
+        output = encode(torch.zeros(1, 32000))
+        self.assertEqual(output.shape, (1, 101, 4))
+        self.assertLess(encoder.frames[-1], 3000)
+        self.assertEqual(encoder.config.max_source_positions, 1500)
+        self.assertIs(encoder.embed_positions, embedding)
+        encoder.fail = True
+        with self.assertRaisesRegex(RuntimeError, "test failure"):
+            encode(torch.zeros(1, 32000))
+        self.assertEqual(encoder.config.max_source_positions, 1500)
+        self.assertIs(encoder.embed_positions, embedding)
 
 
 if __name__ == "__main__":

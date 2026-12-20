@@ -14,10 +14,36 @@ import time
 import wave
 
 from modules.voice_cloning import VoiceCloningError
+from scripts.seed_finetune import checkpoint_path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "models" / "seed_vc"
-CONVERSION_VERSION = "seed-vc-51383efd-25steps-cfg0.7-v1"
+CONVERSION_VERSION = "seed-vc-51383efd-cached-short-whisper-v3"
+CUDA_RUNTIME = ROOT / ".cache/seed_cuda_runtime"
+PERFORMANCE_MODES = {"fast": (8, 6), "balanced": (15, 8), "quality": (25, 10)}
+
+
+def performance_options(checkpoint=""):
+    from modules.database_manager import db
+    # Tuned profiles are evaluated using the full encoder and Quality prompt.
+    mode = "quality" if checkpoint else db.get_setting("seed_voice_mode", "fast")
+    if mode not in PERFORMANCE_MODES:
+        mode = "fast"
+    steps, seconds = PERFORMANCE_MODES[mode]
+    return {"mode": mode, "diffusion_steps": steps, "reference_seconds": seconds}
+
+
+def conversion_cache_identity(checkpoint=""):
+    options = performance_options(checkpoint)
+    identity = f"{CONVERSION_VERSION}:{options['diffusion_steps']}steps:ref{options['reference_seconds']}:cfg0.7"
+    return f"{identity}:tuned:{checkpoint}" if checkpoint else identity
+
+
+def worker_python():
+    python = CUDA_RUNTIME / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if python.is_file() and (CUDA_RUNTIME / "ready.json").is_file():
+        return str(python)
+    return sys.executable
 
 
 class SeedVoiceCloner:
@@ -26,11 +52,17 @@ class SeedVoiceCloner:
         self._process = None
         self._lines = None
 
-    def availability(self):
+    def availability(self, checkpoint=""):
+        if checkpoint:
+            try:
+                if not checkpoint_path(MODELS, checkpoint).is_file():
+                    return False, "This profile's fine-tuned Seed-VC model is missing."
+            except ValueError as exc:
+                return False, str(exc)
         required = [ROOT / "vendor/Seed-VC/inference.py", ROOT / "vendor/seedvc_runtime/transformers/__init__.py",
                     MODELS / "quality.yml", MODELS / "download.json"]
         ready = all(path.is_file() for path in required)
-        return ready, ("Seed-VC quality voice conversion installed (local)." if ready else
+        return ready, ("Seed-VC voice conversion installed (local, Fast / Quality)." if ready else
                        r"Set up quality cloning: .\venv311\Scripts\python.exe scripts\setup_seed_voice.py")
 
     def require_available(self):
@@ -44,7 +76,7 @@ class SeedVoiceCloner:
             return
         self._lines = Queue()
         self._process = subprocess.Popen(
-            [sys.executable, "-u", str(ROOT / "scripts/seed_voice_worker.py")],
+            [worker_python(), "-u", str(ROOT / "scripts/seed_voice_worker.py")],
             cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
@@ -57,7 +89,7 @@ class SeedVoiceCloner:
             lines.put(None)
         Thread(target=read, daemon=True, name="SeedVoiceOutput").start()
 
-    def convert(self, source_path, reference_path, out_path, progress_cb=None):
+    def convert(self, source_path, reference_path, out_path, progress_cb=None, *, checkpoint=""):
         source, reference, output = map(lambda path: Path(path).resolve(), (source_path, reference_path, out_path))
         if not source.is_file() or not reference.is_file():
             raise VoiceCloningError("Source speech or reference recording is missing.")
@@ -69,7 +101,8 @@ class SeedVoiceCloner:
             self._start()
             staged = Path(temporary) / "complete.wav"
             self._process.stdin.write(json.dumps({"source": str(source), "reference": str(reference),
-                                                  "output": str(staged)}) + "\n")
+                                                  "output": str(staged), "seed_checkpoint": checkpoint,
+                                                  **performance_options(checkpoint)}) + "\n")
             self._process.stdin.flush()
             tail = deque(maxlen=10)
             deadline = time.monotonic() + 3600
@@ -83,7 +116,9 @@ class SeedVoiceCloner:
                     notify("Seed-VC is processing locally…")
                     continue
                 if line is None:
-                    raise VoiceCloningError("Seed-VC worker stopped. " + "\n".join(tail)[-1200:])
+                    code = self._process.wait(timeout=3)
+                    self.close()
+                    raise VoiceCloningError(f"Seed-VC worker stopped (exit {code}). " + "\n".join(tail)[-1200:])
                 if not line.startswith("STUDIO_SEED "):
                     tail.append(line)
                     continue

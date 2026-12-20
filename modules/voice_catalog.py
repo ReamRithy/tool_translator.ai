@@ -39,7 +39,8 @@ def profile_for_label(label):
 
 
 def _profile_voice(profile):
-    engine = {"kiri": "kiri-clone", "seed-vc": "seed-vc-clone"}.get(profile.get("provider"), "openvoice-clone")
+    engine = {"kiri": "kiri-clone", "seed-vc": "seed-vc-clone",
+              "voxpocket": "voxpocket-clone"}.get(profile.get("provider"), "openvoice-clone")
     return Voice(engine,
                  profile["name"], profile.get("gender", "unknown"))
 
@@ -61,9 +62,13 @@ def profile_cache_identity(label):
         return ""
     fields = {key: profile.get(key, "") for key in ("provider", "sample_path", "gender", "kiri_voice_id", "base_engine")}
     if profile.get("provider") != "kiri":
+        if profile.get("provider") == "voxpocket":
+            from modules.voxpocket import cache_identity
+            fields["reference_text"] = profile.get("reference_text", "")
+            fields["model_version"] = cache_identity(profile.get("voxpocket_checkpoint", ""))
         if profile.get("provider") == "seed-vc":
-            from modules.seed_voice import CONVERSION_VERSION
-            fields["conversion_version"] = CONVERSION_VERSION
+            from modules.seed_voice import conversion_cache_identity
+            fields["conversion_version"] = conversion_cache_identity(profile.get("seed_checkpoint", ""))
         path = Path(profile.get("sample_path", ""))
         if not path.is_file():
             raise ValueError("Custom voice sample is missing. Add a new recording in Manage Profiles.")

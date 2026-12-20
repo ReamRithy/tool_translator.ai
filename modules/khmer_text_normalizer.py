@@ -164,25 +164,113 @@ _ORDINAL_EN = {
 
 # ពាក្យ​ខ្មែរ​ដែលច្រើន​សរសេរ​ខុស — ផ្ដល់​ការ​ជំនួស​ទៅ​ជា​ស្ដង់ដារ
 _KHMER_SPELLING_FIXES: dict[str, str] = {
-    # ភាព​ខ្មាស → ភាព​ខ្មាស
     "រ៉ូស្ស៊ី":      "រុស្ស៊ី",
     "រុស្សី":        "រុស្ស៊ី",
+    "អ៊ូក្រែន":      "អ៊ុយក្រែន",
     "អ​ូ​ក​្រ​ែ​ន":   "អ៊ុយក្រែន",
-    "ស​ហ​រ​ដ​្ឋ":    "សហរដ្ឋ",
-    # ពាក្យ​ "គីឡូ" ​ → ​ "គីឡូ"
+    "ករ៉េ":          "កូរ៉េ",
+    "ឆេក":           "ឆែក",
+    "អាឡឺម៉ង់":      "អាល្លឺម៉ង់",
+    "គីឡូម៉ែត":     "គីឡូម៉ែត្រ",
     "គីឡូ​ម​ែ​ត​្រ":  "គីឡូម៉ែត្រ",
     "គីឡូ​ម":        "គីឡូម",
-    # ​ "ម​ីល​្លី" ​ → ​ "មីល្លី"
+    "ម៉ែត":          "ម៉ែត្រ",
+    "លីត":           "លីត្រ",
     "ម​ីល​្លី":       "មីល្លី",
-    # ​ "ប​ីល​ាន" ​→ ​ "ប​ីល​្លា​ន" (common error)
-    "ប​ី​ល​ាន":       "ប​ីល​្លា​ន",
-    # ​ NBSP / zero-width
+    "ប៊ីល្លាន":      "ប៊ីលាន",
+    "បីលាន":        "ប៊ីលាន",
+    "ស​ហ​រ​ដ​្ឋ":    "សហរដ្ឋ",
     "\u00a0":         " ",
     "\u200b":         "",
     "\u200c":         "",
     "\u200d":         "",
     "\ufeff":         "",
 }
+
+_KHMER_MONTHS = {
+    1: "មករា", 2: "កុម្ភៈ", 3: "មីនា", 4: "មេសា",
+    5: "ឧសភា", 6: "មិថុនា", 7: "កក្កដា", 8: "សីហា",
+    9: "កញ្ញា", 10: "តុលា", 11: "វិច្ឆិកា", 12: "ធ្នូ",
+}
+
+_KHMER_DIGIT_TRANS = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+
+# Curated core lexicon for longest-match Khmer word segmentation without heavy external deps.
+_KHMER_LEXICON = frozenset({
+    "នៅ", "ពី", "ទៅ", "មក", "ក្នុង", "លើ", "ក្រោម", "ជាមួយ", "សម្រាប់", "ដោយ",
+    "អំពី", "របស់", "នៃ", "ដល់", "តាម", "បាន", "នឹង", "កំពុង", "ហើយ", "ប៉ុន្តែ",
+    "ឬ", "និង", "ទេ", "មិន", "អត់", "គ្មាន", "កុំ", "គាត់", "នាង", "គេ", "ខ្ញុំ",
+    "យើង", "ពួកគេ", "ពួកគាត់", "អ្នកស្រី", "លោក", "អ្នក", "ប្រទេស", "ទីក្រុង",
+    "រុស្ស៊ី", "រុស្សី", "រ៉ូស្ស៊ី", "អ៊ុយក្រែន", "អ៊ូក្រែន", "កូរ៉េ", "ករ៉េ",
+    "ឆែក", "ឆេក", "អាមេរិក", "ចិន", "ជប៉ុន", "ថៃ", "កម្ពុជា", "វៀតណាម",
+    "បារាំង", "អាល្លឺម៉ង់", "អាឡឺម៉ង់", "អង់គ្លេស", "ឥណ្ឌា", "អ៊ីស្រាអែល",
+    "គីឡូម៉ែត្រ", "គីឡូម៉ែត", "គីឡូក្រាម", "ម៉ែត្រ", "ម៉ែត", "លីត្រ", "លីត",
+    "ប៊ីលាន", "លាន", "សែន", "ម៉ឺន", "ពាន់", "រយ", "ភាគរយ", "ដុល្លារ",
+    "សូន្យ", "មួយ", "ពីរ", "បី", "បួន", "ប្រាំ", "ប្រាំមួយ", "ប្រាំពីរ", "ប្រាំបី", "ប្រាំបួន", "ដប់",
+    "ទីនោះ", "ទីនេះ", "ស្ពៃ", "ហ្នឹង", "ញ៉ាំ",
+})
+
+try:
+    from khmernltk import word_tokenize as _khmernltk_tokenize  # type: ignore
+except ImportError:
+    _khmernltk_tokenize = None
+
+
+def _is_khmer_char(ch: str) -> bool:
+    # Include Khmer consonants/vowels/subscripts (\u1780-\u17d3, \u17dd); exclude Khmer punctuation (។៕៖...) and digits.
+    return ("\u1780" <= ch <= "\u17d3") or ch == "\u17dd"
+
+
+def segment_khmer_words(text: str) -> list[str]:
+    """Segment Khmer text into word/punctuation/whitespace tokens for boundary-safe fixes."""
+    if not text:
+        return []
+    if _khmernltk_tokenize is not None:
+        try:
+            tokens = _khmernltk_tokenize(text, return_tokens=True)
+            if isinstance(tokens, list) and tokens:
+                return tokens
+        except Exception:
+            pass
+
+    vocab = _KHMER_LEXICON | set(_KHMER_SPELLING_FIXES) | set(_COUNTRY_SPELLING) | set(_OFFICIAL_COUNTRY_NAMES)
+    vocab = {w for w in vocab if w.strip() and any(_is_khmer_char(c) for c in w)}
+    max_len = max((len(w) for w in vocab), default=1)
+    tokens: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if not _is_khmer_char(ch):
+            j = i + 1
+            while j < n and not _is_khmer_char(text[j]) and ch.isspace() == text[j].isspace():
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+        matched = None
+        for length in range(min(max_len, n - i), 1, -1):
+            candidate = text[i:i + length]
+            if candidate in vocab:
+                # Never split before a trailing coeng/vowel/diacritic combining sign.
+                if i + length < n and "\u17b6" <= text[i + length] <= "\u17dd":
+                    continue
+                if i + length < n and text[i + length] == "\u17d2":
+                    continue
+                matched = candidate
+                break
+        if matched is not None:
+            tokens.append(matched)
+            i += len(matched)
+        else:
+            j = i + 1
+            while j < n and _is_khmer_char(text[j]):
+                # Stop at any position where a known lexicon word begins.
+                if any(text.startswith(w, j) for w in vocab if len(w) >= 2):
+                    break
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+    return tokens
 
 
 def _int_to_khmer(n: int) -> str:
@@ -266,13 +354,12 @@ def _apply_replacements(text: str, mapping: dict[str, str]) -> str:
 
 
 def _fix_country_names(text: str) -> str:
-    """Correct standalone names without inserting words into the script."""
-    for wrong, right in sorted(_COUNTRY_SPELLING.items(), key=lambda x: -len(x[0])):
-        text = re.sub(
-            rf"(?<!\S){re.escape(wrong)}(?=[\s,។៕.!?៖;:\"”»]|$)", right,
-            text,
-        )
-    return text
+    """Correct standalone names via word boundaries without breaking surrounding words."""
+    tokens = segment_khmer_words(text)
+    if not tokens:
+        return text
+    fixed = [_COUNTRY_SPELLING.get(tok, tok) for tok in tokens]
+    return "".join(fixed)
 
 
 def _clean_zwsp(text: str) -> str:
@@ -284,10 +371,167 @@ def _clean_zwsp(text: str) -> str:
 
 
 def _apply_khmer_spelling_fixes(text: str) -> str:
-    """Correct common Khmer spelling mistakes before TTS."""
-    for wrong, right in _KHMER_SPELLING_FIXES.items():
-        text = re.sub(rf"(?<!\S){re.escape(wrong)}(?=[\s,។៕.!?៖;:\"”»]|$)", right, text)
+    """Correct common Khmer spelling mistakes using word segmentation boundaries."""
+    tokens = segment_khmer_words(text)
+    if not tokens:
+        return text
+    return "".join(_KHMER_SPELLING_FIXES.get(tok, tok) for tok in tokens)
+
+
+def _ascii_digits(s: str) -> str:
+    return s.translate(_KHMER_DIGIT_TRANS)
+
+
+_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9\u17e0-\u17e9./-])"
+    r"(?:\+?855[\s-]?(?:0|០)?\d{7,9}|[0០][0-9\u17e0-\u17e9]{1,2}(?:[-\s][0-9\u17e0-\u17e9]{3}){1,2}[0-9\u17e0-\u17e9]{0,2}|[0០][0-9\u17e0-\u17e9]{7,10})"
+    r"(?![A-Za-z0-9\u17e0-\u17e9./-])"
+)
+_DATE_DMY_RE = re.compile(r"(?<![A-Za-z0-9\u17e0-\u17e9])([0-9\u17e0-\u17e9]{1,2})[/\-]([0-9\u17e0-\u17e9]{1,2})[/\-]([0-9\u17e0-\u17e9]{4})(?![A-Za-z0-9\u17e0-\u17e9])")
+_DATE_YMD_RE = re.compile(r"(?<![A-Za-z0-9\u17e0-\u17e9])([0-9\u17e0-\u17e9]{4})[/\-]([0-9\u17e0-\u17e9]{1,2})[/\-]([0-9\u17e0-\u17e9]{1,2})(?![A-Za-z0-9\u17e0-\u17e9])")
+_TIME_RE = re.compile(r"(ម៉ោង\s*)?(?<![0-9\u17e0-\u17e9.:])([0-9\u17e0-\u17e9]{1,2}):([0-9\u17e0-\u17e9]{2})(?!:[0-9\u17e0-\u17e9])(?:\s*នាទី)?")
+_RANGE_RE = re.compile(r"(?<![A-Za-z0-9\u17e0-\u17e9\-/])(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9\u17e0-\u17e9\-/])")
+
+
+def _expand_special_numbers(text: str) -> str:
+    """Expand phone numbers, dates, clock times, and numeric ranges naturally for TTS."""
+    def _phone_repl(m: re.Match) -> str:
+        raw = _ascii_digits(m.group(0)).strip()
+        if raw.startswith("+"):
+            groups = [g for g in re.split(r"[\s-]+", raw[1:]) if g]
+            return "បូក " + ", ".join(_digits_spoken(g) for g in groups)
+        groups = [g for g in re.split(r"[\s-]+", raw) if g]
+        if len(groups) > 1:
+            return ", ".join(_digits_spoken(g) for g in groups)
+        return _digits_spoken(raw)
+
+    def _date_words(day: int, month: int, year: int) -> str | None:
+        if not (1 <= day <= 31 and 1 <= month <= 12 and 1000 <= year <= 2999):
+            return None
+        month_word = _KHMER_MONTHS.get(month, _int_to_khmer(month))
+        return f"ថ្ងៃទី {_int_to_khmer(day)} ខែ {month_word} ឆ្នាំ {_int_to_khmer(year)}"
+
+    def _dmy_repl(m: re.Match) -> str:
+        d, mo, y = int(_ascii_digits(m.group(1))), int(_ascii_digits(m.group(2))), int(_ascii_digits(m.group(3)))
+        return _date_words(d, mo, y) or m.group(0)
+
+    def _ymd_repl(m: re.Match) -> str:
+        y, mo, d = int(_ascii_digits(m.group(1))), int(_ascii_digits(m.group(2))), int(_ascii_digits(m.group(3)))
+        return _date_words(d, mo, y) or m.group(0)
+
+    def _time_repl(m: re.Match) -> str:
+        hour, minute = int(_ascii_digits(m.group(2))), int(_ascii_digits(m.group(3)))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return m.group(0)
+        hour_word = _int_to_khmer(hour)
+        if minute == 0:
+            return f"ម៉ោង {hour_word} គត់"
+        return f"ម៉ោង {hour_word} {_int_to_khmer(minute)} នាទី"
+
+    def _range_repl(m: re.Match) -> str:
+        a = _number_to_khmer_str(m.group(1))
+        b = _number_to_khmer_str(m.group(2))
+        return f"{a} ដល់ {b}"
+
+    text = _DATE_DMY_RE.sub(_dmy_repl, text)
+    text = _DATE_YMD_RE.sub(_ymd_repl, text)
+    text = _TIME_RE.sub(_time_repl, text)
+    text = _PHONE_RE.sub(_phone_repl, text)
+    text = _RANGE_RE.sub(_range_repl, text)
     return text
+
+
+def _number_to_khmer_str(raw: str) -> str:
+    raw = raw.replace(",", "")
+    if "." in raw:
+        int_part, dec_part = raw.split(".", 1)
+        int_words = _int_to_khmer(int(int_part)) if int_part else _ONES[0]
+        dec_words = _dec_part_to_khmer(dec_part)
+        return f"{int_words}ចុច{dec_words}" if dec_words else int_words
+    return _int_to_khmer(int(raw))
+
+
+def normalize_subtitle_text(text: str) -> str:
+    """Clean invisible chars & fix Khmer spelling for subtitle display (never alters numbers/terms)."""
+    if not text:
+        return text
+    text = _clean_zwsp(text)
+    text = _fix_country_names(text)
+    text = _apply_khmer_spelling_fixes(text)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def apply_pronunciation_map(text: str, pronunciation_map: dict[str, str] | None = None) -> str:
+    """Apply per-project or provider pronunciation overrides cleanly on word boundaries."""
+    if not text or not pronunciation_map:
+        return text
+    khmer_overrides = {k: v for k, v in pronunciation_map.items() if k and any(_is_khmer_char(c) for c in k)}
+    other_overrides = {k: v for k, v in pronunciation_map.items() if k and k not in khmer_overrides}
+    if khmer_overrides:
+        tokens = segment_khmer_words(text)
+        text = "".join(khmer_overrides.get(tok, tok) for tok in tokens)
+    for src, dst in sorted(other_overrides.items(), key=lambda x: -len(x[0])):
+        text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(src)}(?![A-Za-z0-9])", dst, text)
+    return text
+
+
+def prepare_tts_text(
+    khmer_text: str,
+    tts_text: str = "",
+    engine: str = "edge-tts",
+    pronunciation_map: dict[str, str] | None = None,
+) -> str:
+    """Resolve spoken TTS text separately from display subtitle text."""
+    base = (tts_text or "").strip() or (khmer_text or "").strip()
+    if not base:
+        return ""
+    base = apply_pronunciation_map(base, pronunciation_map)
+    if engine == "voxpocket-clone":
+        return normalize_for_voxpocket(base) or base
+    if engine in {"kiri-tts", "kiri-clone"}:
+        return normalize_for_kiri(base) or base
+    return normalize_for_tts(base) or base
+
+
+# Do not repeat an entire unspaced Khmer clause when a lightweight tokenizer
+# cannot identify the final word. Expand known reduplicants at the mark only.
+_VOX_REPEATED_WORDS = (
+    "នីមួយ", "សន្សឹម", "ភ្លាម", "ម្ដង", "ម្តង", "បន្តិច", "ប្រឡោះ", "មួយ", "អ្វី",
+    "តូច", "ធំ", "ស្រស់", "ល្អ", "ថ្មី", "ចាស់", "ផ្សេង", "ច្រើន", "តិច", "ឆាប់",
+    "យឺត", "ញឹក", "ខ្លាំង", "ស្ងាត់", "ស្រួល", "ស្មើ", "វែង", "ខ្លី", "ឆ្ងាយ",
+    "ជិត", "រឿយ", "ច្បាស់", "ខ្ពស់", "ទាប", "ងាយ", "ត្រង់", "ស្ដើង", "ក្រាស់",
+    "លឿន", "រាល់", "ដដែល", "ទៀត", "ស្រាល", "ធ្ងន់", "ភ្ញាក់", "ជាប់", "ប្លែក",
+    "កុះករ", "ហូរហែ",
+)
+_VOX_REPETITION = re.compile(
+    "(" + "|".join(re.escape(word) for word in sorted(_VOX_REPEATED_WORDS, key=len, reverse=True))
+    + r")\s*ៗ"
+)
+_VOX_UNSEEN_REPETITION = re.compile(r"([\u1780-\u17d6\u17d8-\u17ff]+)\s*ៗ")
+
+
+def _expand_unseen_repetition(match: re.Match) -> str:
+    chunk = match.group(1)
+    tokens = [tok for tok in segment_khmer_words(chunk) if tok.strip()]
+    if not tokens:
+        return chunk
+    last = tokens[-1]
+    if len(last) >= 2 and all(_is_khmer_char(ch) for ch in last):
+        return chunk + last
+    return chunk
+
+
+def normalize_for_voxpocket(text: str) -> str:
+    """Keep native Khmer/English reading and expand supported repetition marks.
+
+    VoxPocket's external normalizer is disabled. Its model card specifically
+    asks for doubled words to be written out; display subtitles stay untouched.
+    """
+    normalized = normalize_for_kiri(text)
+    normalized = _VOX_REPETITION.sub(lambda match: match[1] + match[1], normalized)
+    if "\u17d7" in normalized:
+        normalized = _VOX_UNSEEN_REPETITION.sub(_expand_unseen_repetition, normalized)
+    return normalized
 
 
 def _ensure_unit_spacing(text: str) -> str:
@@ -347,7 +591,8 @@ def normalize_for_kiri(text: str) -> str:
     text = re.sub(r"(?<=\d)\s*kg\b", " គីឡូក្រាម", text, flags=re.IGNORECASE)
     text = _apply_currency(r'\$\s*(\d[\d,]*(?:\.\d+)?)', "ដុល្លារ", text)
 
-    # Numbers → Khmer words
+    # Numbers → Khmer words (special phone/date/time/range formats first)
+    text = _expand_special_numbers(text)
     text = _kiri_numbers(text)
     text = _ensure_unit_spacing(text)
 
@@ -391,7 +636,8 @@ def normalize_for_tts(text: str) -> str:
     text = re.sub(r"(\d)\s*kg\b",  r"\1 គីឡូក្រាម",  text, flags=re.IGNORECASE)
     text = re.sub(r"(\d)\s*m\b",   r"\1 ម៉ែត្រ",      text, flags=re.IGNORECASE)
 
-    # Numbers → Khmer words
+    # Numbers → Khmer words (special phone/date/time/range formats first)
+    text = _expand_special_numbers(text)
     text = _NUM_RE.sub(_number_to_khmer, text)
     text = _ensure_unit_spacing(text)
 

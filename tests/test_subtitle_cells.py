@@ -5,7 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import unittest
 
-from PyQt6.QtCore import Qt, QRect
+from PyQt6.QtCore import Qt, QRect, QElapsedTimer
 from PyQt6.QtGui import QImage, QColor, QPainter, QFontDatabase
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QStyleOptionViewItem, QStyle, QLineEdit
@@ -42,7 +42,7 @@ class SubtitleCellTests(unittest.TestCase):
     def test_ids_are_visible_readonly_and_unchanged_by_filtering_or_editing(self):
         table = self.table
         self.assertFalse(table.isColumnHidden(0))
-        self.assertEqual(table.horizontalHeaderItem(0).text(), "ID")
+        self.assertEqual(table.horizontalHeaderItem(0).text(), "#")
         self.assertEqual([table.item(row, 0).text() for row in range(2)], ["7", "42"])
         self.assertFalse(table.item(1, 0).flags() & Qt.ItemFlag.ItemIsEditable)
         self.page.search_box.setText("Second")
@@ -94,7 +94,11 @@ class SubtitleCellTests(unittest.TestCase):
         self.fixture.app.processEvents()
         self.assertTrue(self.table.visualRect(index).contains(editor.geometry()))
         QTest.keyClick(editor, Qt.Key.Key_Return)
-        QTest.qWait(150)
+        # Shaping long Khmer text can delay the resize timer in a combined suite.
+        elapsed = QElapsedTimer()
+        elapsed.start()
+        while self.table.rowHeight(0) <= initial_height and elapsed.elapsed() < 1500:
+            QTest.qWait(20)
         self.assertEqual(self.table.item(0, 3).text(), self.long_text)
         self.assertGreater(self.table.rowHeight(0), initial_height)
 

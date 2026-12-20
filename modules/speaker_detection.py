@@ -118,20 +118,31 @@ def detect_speakers(media_path, timings, progress_cb=None):
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if decoded.returncode:
-        raise SpeakerDetectionError("Could not decode the original audio for speaker detection.")
+        err_tail = decoded.stderr.decode(errors="replace").strip()[-300:]
+        detail = f" ({err_tail})" if err_tail else ""
+        raise SpeakerDetectionError(f"Could not decode the original audio for speaker detection{detail}.")
     audio = np.frombuffer(decoded.stdout, dtype="<f4")
-    vectors, positions = [], []
-    # Bound the analysis window per line. Keep subtitle timings untouched.
-    for index, (start, end) in enumerate(timings):
-        middle = (start + end) / 2
-        left, right = max(start, middle - 4), min(end, middle + 4)
-        clip = audio[int(left * 16000):int(right * 16000)]
-        if clip.size < 6400 or np.sqrt(np.mean(clip ** 2)) < .003:
-            continue
-        vectors.append(embedding(clip, session))
-        positions.append(index)
-        if index % 5 == 0:
-            notify(f"Auto Detect Speaker: {index + 1}/{len(timings)} subtitle lines analyzed…")
+
+    def _collect(min_samples: int, min_rms: float):
+        vecs, pos = [], []
+        # Bound the analysis window per line. Keep subtitle timings untouched.
+        for index, (start, end) in enumerate(timings):
+            middle = (start + end) / 2
+            left, right = max(start, middle - 4), min(end, middle + 4)
+            clip = audio[int(left * 16000):int(right * 16000)]
+            if clip.size < min_samples or float(np.sqrt(np.mean(clip ** 2))) < min_rms:
+                continue
+            if clip.size < 6400:
+                clip = np.pad(clip, (0, 6400 - clip.size))
+            vecs.append(embedding(clip, session))
+            pos.append(index)
+            if index % 5 == 0:
+                notify(f"Auto Detect Speaker: {index + 1}/{len(timings)} subtitle lines analyzed…")
+        return vecs, pos
+
+    vectors, positions = _collect(6400, .003)
+    if not vectors:
+        vectors, positions = _collect(3200, .0005)
     if not vectors:
         raise SpeakerDetectionError("No clear speech found. Check the original audio, or turn off Auto Detect Speaker.")
     grouped = cluster_embeddings(vectors)
@@ -159,25 +170,31 @@ def _detect_dialogue_speakers(texts, media_path, timings, progress_cb):
     return speakers
 
 
-def generate_detected_voices(texts, tts, selected_voice, speed, pitch, media_path, timings,
-                             progress_cb=None, *, max_workers=8):
+def detect_speaker_assignments(texts, selected_voice, media_path, timings, progress_cb=None):
+    """Detect dialogue speakers and map each row to an assigned voice label."""
     from modules.voice_catalog import speaker_voices
-    from modules.voice_batch import generate_voice_batch
     speakers = _detect_dialogue_speakers(texts, media_path, timings, progress_cb)
     voices = speaker_voices(selected_voice, speakers)
     if len(set(speakers) - {""}) > len(set(voices)) and progress_cb:
         progress_cb("This provider has fewer voices than detected speakers; some speakers share a voice.")
-    result = generate_voice_batch(texts, tts, selected_voice, speed, pitch, progress_cb,
-                                  max_workers=max_workers, voice_labels=voices)
+    return speakers, voices
+
+
+def generate_detected_voices(texts, tts, selected_voice, speed, pitch, media_path, timings,
+                             progress_cb=None, *, max_workers=8, speeds=None):
+    from modules.voice_batch import generate_voice_batch
+    speakers, voices = detect_speaker_assignments(texts, selected_voice, media_path, timings, progress_cb)
+    kwargs = {"max_workers": max_workers, "voice_labels": voices}
+    if speeds is not None:
+        kwargs["speeds"] = speeds
+    result = generate_voice_batch(texts, tts, selected_voice, speed, pitch, progress_cb, **kwargs)
     result.speakers = speakers
     return result
 
 
 def generate_detected_single(texts, row, tts, selected_voice, speed, pitch, media_path, timings, progress_cb=None):
-    from modules.voice_catalog import speaker_voices
     from modules.voice_batch import generate_cached_voice
-    speakers = _detect_dialogue_speakers(texts, media_path, timings, progress_cb)
-    voices = speaker_voices(selected_voice, speakers)
+    speakers, voices = detect_speaker_assignments(texts, selected_voice, media_path, timings, progress_cb)
     result = generate_cached_voice(texts[row], tts, voices[row], speed, pitch, progress_cb)
     result.speaker_id = speakers[row]
     return result

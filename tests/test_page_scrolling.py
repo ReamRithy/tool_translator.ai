@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from PyQt6.QtCore import Qt, QPoint, QPointF, pyqtSignal
-from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtGui import QWheelEvent, QFontDatabase
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QTableWidgetItem, QStyleOptionButton, QStyle
 
@@ -31,6 +31,10 @@ class PageScrollingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        # Windows' offscreen platform does not discover installed fonts.
+        if not QFontDatabase.families():
+            for filename in ("segoeui.ttf", "arial.ttf", "KhmerUI.ttf", "leelawui.ttf", "seguiemj.ttf"):
+                QFontDatabase.addApplicationFont("C:/Windows/Fonts/" + filename)
 
     def setUp(self):
         database = Mock()
@@ -53,6 +57,9 @@ class PageScrollingTests(unittest.TestCase):
         self.window.nav_buttons[3].click()
         self.window.show()
         self.app.processEvents()
+        # Qt's offscreen platform can retain Ctrl after a shortcut closes a page.
+        # Keep selection/edit tests independent of shortcuts in earlier fixtures.
+        QTest.keyRelease(self.window, Qt.Key.Key_Control)
         self.scroll = self.window.stack.currentWidget()
         self.page = self.window.subtitle_page
 
@@ -72,6 +79,8 @@ class PageScrollingTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_wheel_scrolls_page_in_both_directions_and_sidebar_stays_fixed(self):
+        self.window.resize(1100, 600)
+        self.app.processEvents()
         self.assertIsInstance(self.scroll, ScrollablePage)
         self.assertIs(self.scroll.widget(), self.page)
         bar = self.scroll.verticalScrollBar()
@@ -86,6 +95,8 @@ class PageScrollingTests(unittest.TestCase):
         self.assertEqual(self.window.nav_buttons[3].mapToGlobal(QPoint()), sidebar_position)
 
     def test_keyboard_and_dragging_bar_reach_bottom_controls(self):
+        self.window.resize(1100, 600)
+        self.app.processEvents()
         bar = self.scroll.verticalScrollBar()
         QTest.mouseClick(self.page, Qt.MouseButton.LeftButton, pos=QPoint(2, 2))
         self.assertTrue(self.scroll.hasFocus())
@@ -139,16 +150,19 @@ class PageScrollingTests(unittest.TestCase):
                 self.assertEqual(self.window.size().height(), 560)
                 self.assertGreater(self.scroll.verticalScrollBar().maximum(), 0)
                 self.assertGreater(self.scroll.horizontalScrollBar().maximum(), 0)
-                self.scroll.ensureWidgetVisible(self.page.btn_export_format)
+                self.scroll.ensureWidgetVisible(self.page.promo_end_edit)
                 self.app.processEvents()
-                point = self.page.btn_export_format.mapTo(self.scroll.viewport(),
-                                                         self.page.btn_export_format.rect().center())
+                point = self.page.promo_end_edit.mapTo(self.scroll.viewport(),
+                                                      self.page.promo_end_edit.rect().center())
                 self.assertTrue(self.scroll.viewport().rect().contains(point))
 
     def test_sidebar_can_hide_and_reopen_without_changing_the_current_workspace(self):
-        # The reference workspace opens with navigation collapsed.
+        # The reference starts without a rail; navigation remains available
+        # from the project menu and its keyboard shortcut.
         self.assertFalse(self.window.sidebar.isVisible())
-        self.window.sidebar_toggle.click()
+        self.window.navigation_action.trigger()
+        self.app.processEvents()
+        self.assertTrue(self.window.sidebar.isVisible())
         self.app.processEvents()
         initial_width = self.window.stack.width()
         sidebar_width = self.window.sidebar.width()
@@ -159,13 +173,13 @@ class PageScrollingTests(unittest.TestCase):
                 self.window.sidebar_toggle.click()
                 self.app.processEvents()
                 self.assertFalse(self.window.sidebar.isVisible())
-                self.assertTrue(self.window.sidebar_toggle.isVisible())
+                self.assertFalse(self.window.sidebar_toggle.isVisible())
                 self.assertEqual(self.window.sidebar_toggle.arrowType(), Qt.ArrowType.RightArrow)
                 self.assertEqual(self.window.stack.width(), initial_width + sidebar_width)
                 self.assertIs(self.window.stack.currentWidget(), self.scroll)
                 self.assertIs(self.page.player, player)
                 self.assertTrue(self.window.nav_buttons[3].isChecked())
-                self.window.sidebar_toggle.click()
+                self.window.navigation_action.trigger()
                 self.app.processEvents()
                 self.assertTrue(self.window.sidebar.isVisible())
                 self.assertEqual(self.window.sidebar_toggle.arrowType(), Qt.ArrowType.LeftArrow)

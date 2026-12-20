@@ -74,6 +74,32 @@ class VoiceProfileDialogTests(unittest.TestCase):
         self.assertEqual(saved["base_engine"], "khmer-vits")
         self.assertTrue(self.dialog.btn_upload.isEnabled())
 
+    def test_voxpocket_profile_requires_and_saves_reference_transcript(self):
+        self.stage_and_wait(self.reference)
+        self.dialog.provider_combo.setCurrentIndex(self.dialog.provider_combo.findData("voxpocket"))
+        self.dialog.name_input.setText("VoxPocket test")
+        self.assertFalse(self.dialog.base_engine_combo.isEnabled())
+        self.assertFalse(self.dialog.reference_text_edit.isHidden())
+        self.dialog._on_save_profile()
+        self.database.save_voice_profile.assert_not_called()
+        self.assertIn("exact words", self.dialog.status_label.text())
+        self.dialog.reference_text_edit.setPlainText("你好，朋友。")
+        self.dialog._on_save_profile()
+        profile = self.database.save_voice_profile.call_args.kwargs
+        self.assertEqual(profile["provider"], "voxpocket")
+        self.assertEqual(profile["reference_text"], "你好，朋友。")
+
+    def test_voxpocket_rejects_long_reference_instead_of_mismatching_its_transcript(self):
+        tone = 0.3 * np.sin(2 * np.pi * 200 * np.arange(SAMPLE_RATE * 12) / SAMPLE_RATE)
+        write_wav(self.reference, tone)
+        self.stage_and_wait(self.reference)
+        self.dialog.provider_combo.setCurrentIndex(self.dialog.provider_combo.findData("voxpocket"))
+        self.dialog.name_input.setText("Long reference")
+        self.dialog.reference_text_edit.setPlainText("Exact words")
+        self.dialog._on_save_profile()
+        self.database.save_voice_profile.assert_not_called()
+        self.assertIn("6–9", self.dialog.status_label.text())
+
     def test_kiri_save_waits_for_server_and_stores_returned_id(self):
         self.stage_and_wait(self.reference)
         self.dialog.provider_combo.setCurrentIndex(self.dialog.provider_combo.findData("kiri"))
@@ -169,6 +195,24 @@ class VoiceProfileDialogTests(unittest.TestCase):
         self.dialog.profile_list.setCurrentItem(item)
         self.dialog._on_load_selected()
         self.assertEqual(self.dialog._sample_path, "")
+
+    def test_editing_a_tuned_voice_preserves_its_weights_only_for_the_original_sample(self):
+        self.database.get_voice_profile.return_value = dict(
+            name="Narrator", sample_path=str(self.reference), provider="seed-vc",
+            base_engine="khmer-vits", seed_checkpoint="a" * 64)
+        item = QListWidgetItem("Narrator")
+        item.setData(Qt.ItemDataRole.UserRole, "Narrator")
+        self.dialog.profile_list.addItem(item)
+        self.dialog.profile_list.setCurrentItem(item)
+        self.dialog._on_load_selected()
+        self.dialog.notes_input.setPlainText("Updated notes")
+        self.dialog._on_save_profile()
+        saved = self.database.save_voice_profile.call_args.kwargs
+        self.assertEqual(saved["sample_path"], str(self.reference))
+        self.assertEqual(saved["seed_checkpoint"], "a" * 64)
+        self.stage_and_wait(self.reference)
+        self.dialog._on_save_profile()
+        self.assertEqual(self.database.save_voice_profile.call_args.kwargs["seed_checkpoint"], "")
 
 
 if __name__ == "__main__":

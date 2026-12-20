@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
 )
 
 from modules.database_manager import db
-from modules.speech_to_text import MODEL_SIZES
+from modules.speech_to_text import MODEL_SIZES, SOURCE_LANGUAGES, normalize_model_size, normalize_stt_device
 from modules.text_to_speech import VOICE_PRESETS
 from modules.translator import GEMINI_MODEL, _HAS_GEMINI, _HAS_OFFLINE_TRANSLATE
 
@@ -164,6 +164,8 @@ class SettingsPage(QWidget):
         row2.addWidget(QLabel("Default STT Model:"))
         self.stt_combo = QComboBox()
         self.stt_combo.addItems(MODEL_SIZES)
+        self.stt_combo.setCurrentText(normalize_model_size(db.get_setting("stt_model", "")))
+        self.stt_combo.setToolTip("medium: default. large-v3: larger model, more memory/time. tiny/base: faster, lower accuracy.")
         row2.addWidget(self.stt_combo)
         row2.addSpacing(20)
         row2.addWidget(QLabel("Default AI Voice:"))
@@ -173,6 +175,37 @@ class SettingsPage(QWidget):
         row2.addWidget(self.voice_combo)
         row2.addStretch()
         engine_card.layout().addLayout(row2)
+        stt_row = QHBoxLayout()
+        stt_row.addWidget(QLabel("Source audio language:"))
+        self.stt_language_combo = QComboBox()
+        for label, code in SOURCE_LANGUAGES.items():
+            self.stt_language_combo.addItem(label, code)
+        saved_language = db.get_setting("stt_language", "auto")
+        self.stt_language_combo.setCurrentIndex(max(0, self.stt_language_combo.findData(
+            None if saved_language == "auto" else saved_language)))
+        stt_row.addWidget(self.stt_language_combo)
+        stt_row.addStretch()
+        engine_card.layout().addLayout(stt_row)
+        stt_note = QLabel("For fast Chinese dialogue, choose Chinese and medium or large-v3. Models download on first use.")
+        stt_note.setWordWrap(True)
+        engine_card.layout().addWidget(stt_note)
+        self.stt_combo.currentTextChanged.connect(self._save_transcription_defaults)
+        self.stt_language_combo.currentIndexChanged.connect(self._save_transcription_defaults)
+        device_row = QHBoxLayout()
+        device_row.addWidget(QLabel("Speech recognition device:"))
+        self.stt_device_combo = QComboBox()
+        self.stt_device_combo.addItem("CPU (default)", "cpu")
+        self.stt_device_combo.addItem("NVIDIA GPU (CUDA)", "cuda")
+        self.stt_device_combo.setCurrentIndex(self.stt_device_combo.findData(
+            normalize_stt_device(db.get_setting("stt_device", "cpu"))))
+        self.stt_device_combo.setToolTip(
+            "Applies to the next transcription. CUDA requires a compatible NVIDIA GPU and CUDA runtime."
+        )
+        self.stt_device_combo.currentIndexChanged.connect(
+            lambda: db.save_setting("stt_device", self.stt_device_combo.currentData()))
+        device_row.addWidget(self.stt_device_combo)
+        device_row.addStretch()
+        engine_card.layout().addLayout(device_row)
         generation_row = QHBoxLayout()
         generation_row.addWidget(QLabel("Generate Voice processing:"))
         self.generation_workers_combo = QComboBox()
@@ -194,6 +227,21 @@ class SettingsPage(QWidget):
         generation_row.addWidget(self.generation_workers_combo)
         generation_row.addStretch()
         engine_card.layout().addLayout(generation_row)
+
+        seed_row = QHBoxLayout()
+        seed_row.addWidget(QLabel("Standard Seed-VC profiles:"))
+        self.seed_speed_combo = QComboBox()
+        for title, key in (("Fast — 8 steps", "fast"), ("Balanced — 15 steps", "balanced"),
+                           ("Quality — 25 steps", "quality")):
+            self.seed_speed_combo.addItem(title, key)
+        saved_seed_mode = db.get_setting("seed_voice_mode", "fast")
+        self.seed_speed_combo.setCurrentIndex(max(0, self.seed_speed_combo.findData(saved_seed_mode)))
+        self.seed_speed_combo.setToolTip("Fast uses a shorter reference and fewer diffusion steps. Fine-tuned profiles always use Quality.")
+        self.seed_speed_combo.currentIndexChanged.connect(
+            lambda: db.save_setting("seed_voice_mode", self.seed_speed_combo.currentData()))
+        seed_row.addWidget(self.seed_speed_combo)
+        seed_row.addStretch()
+        engine_card.layout().addLayout(seed_row)
 
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel("Voice Generation Mode:"))
@@ -249,6 +297,32 @@ class SettingsPage(QWidget):
         layout.addStretch()
 
     # ------------------------------------------------------------------ #
+    def _save_transcription_defaults(self):
+        model = self.stt_combo.currentText()
+        language = self.stt_language_combo.currentData() or "auto"
+        db.save_setting("stt_model", model)
+        db.save_setting("stt_language", language)
+        from PyQt6.QtWidgets import QApplication
+        for widget in QApplication.instance().allWidgets():
+            if hasattr(widget, "set_transcription_defaults"):
+                widget.set_transcription_defaults(model, language)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # The editor menu also changes these defaults during the same session.
+        self.stt_combo.blockSignals(True)
+        self.stt_language_combo.blockSignals(True)
+        self.stt_device_combo.blockSignals(True)
+        self.stt_combo.setCurrentText(normalize_model_size(db.get_setting("stt_model", "")))
+        language = db.get_setting("stt_language", "auto")
+        self.stt_language_combo.setCurrentIndex(max(0, self.stt_language_combo.findData(
+            None if language == "auto" else language)))
+        self.stt_device_combo.setCurrentIndex(self.stt_device_combo.findData(
+            normalize_stt_device(db.get_setting("stt_device", "cpu"))))
+        self.stt_combo.blockSignals(False)
+        self.stt_language_combo.blockSignals(False)
+        self.stt_device_combo.blockSignals(False)
+
     def _save_generation_workers(self):
         db.save_setting("voice_generation_workers", str(self.generation_workers_combo.currentData()))
 
