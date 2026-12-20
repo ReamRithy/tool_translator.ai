@@ -405,24 +405,35 @@ class VideoProcessor:
                     ProductPromoConfig, TextMotionConfig,
                     render_motion_text_image, render_product_promo_image,
                 )
-                out_w, out_h = tuple(video_size) if video_size else self.get_display_size(video_path)
+                from modules.video_formats import video_content_rect
+                source_size = self.get_display_size(video_path)
+                out_w, out_h = tuple(video_size) if video_size else source_size
+                content_x, content_y, content_w, content_h = video_content_rect(
+                    source_size, (out_w, out_h), video_fit
+                )
                 motion_cfg = TextMotionConfig.from_dict(text_motion) if isinstance(text_motion, dict) else text_motion
                 if motion_cfg and motion_cfg.enabled:
-                    m_img = render_motion_text_image(motion_cfg, out_w, out_h)
+                    m_img = render_motion_text_image(motion_cfg, content_w, content_h)
                     m_path = os.path.join(temporary, "motion_text.png")
                     m_img.save(m_path, "PNG")
-                    mx, my = motion_cfg.ffmpeg_xy_expr(out_w, out_h, m_img.width(), m_img.height())
+                    mx, my = motion_cfg.ffmpeg_xy_expr(content_w, content_h, m_img.width(), m_img.height())
+                    if content_x:
+                        mx = f"{content_x}+({mx})"
+                    if content_y:
+                        my = f"{content_y}+({my})"
                     overlay_specs.append((
                         m_path,
                         f"overlay=x='{mx}':y='{my}':enable='between(t\\,{motion_cfg.start:.3f}\\,{motion_cfg.end:.3f})':format=auto",
                     ))
                 promo_cfg = ProductPromoConfig.from_dict(product_promo) if isinstance(product_promo, dict) else product_promo
                 if promo_cfg and promo_cfg.enabled:
-                    p_img = render_product_promo_image(promo_cfg, out_w)
+                    p_img = render_product_promo_image(promo_cfg, content_w)
                     if not p_img.isNull():
                         p_path = os.path.join(temporary, "logo_overlay.png")
                         p_img.save(p_path, "PNG")
-                        px, py = promo_cfg.corner_xy(out_w, out_h, p_img.width(), p_img.height())
+                        px, py = promo_cfg.corner_xy(content_w, content_h, p_img.width(), p_img.height())
+                        px += content_x
+                        py += content_y
                         overlay_specs.append((
                             p_path,
                             f"overlay=x={px}:y={py}:enable='between(t\\,{promo_cfg.start:.3f}\\,{promo_cfg.end:.3f})':format=auto",

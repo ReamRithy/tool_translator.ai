@@ -55,3 +55,25 @@ def video_size_filters(size=None, fit="fit"):
     else:
         filters.append(f"crop={width}:{height}:(iw-ow)/2:(ih-oh)/2")
     return [*filters, "setsar=1", "format=yuv420p"]
+
+
+def video_content_rect(source_size, output_size=None, fit="fit"):
+    """Return (x, y, width, height) of the displayed video frame inside output_size.
+
+    Matches video_size_filters(..., fit='fit') letterboxing/pillarboxing so
+    overlays anchored to the video content stay on the exact same pixels in
+    export as in PreviewStage (which uses VideoPreview.content_rect()).
+    """
+    if not output_size:
+        sw, sh = source_size
+        return 0, 0, int(sw), int(sh)
+    ow, oh = int(output_size[0]), int(output_size[1])
+    if fit == "fill" or not source_size:
+        return 0, 0, ow, oh
+    sw, sh = float(source_size[0]), float(source_size[1])
+    if sw <= 0 or sh <= 0 or (round(sw) == ow and round(sh) == oh):
+        return 0, 0, ow, oh
+    scale = min(ow / sw, oh / sh)
+    cw = max(2, min(ow, int(round(sw * scale / 2.0)) * 2))
+    ch = max(2, min(oh, int(round(sh * scale / 2.0)) * 2))
+    return (ow - cw) // 2, (oh - ch) // 2, cw, ch

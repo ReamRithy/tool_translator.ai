@@ -192,7 +192,7 @@ class ProductPromoConfig:
         ).validated()
 
     def corner_xy(self, frame_w: int, frame_h: int, card_w: int, card_h: int) -> tuple[int, int]:
-        margin = max(10, round(min(frame_w, frame_h) * 0.025))
+        margin = max(2, round(min(frame_w, frame_h) * 0.025))
         left = "left" in self.position.lower()
         bottom = "bottom" in self.position.lower()
         x = margin if left else max(margin, frame_w - card_w - margin)

@@ -91,6 +91,62 @@ class OverlayExportTests(unittest.TestCase):
                 )
                 self.assertGreater(changed, 20)
 
+    def test_logo_stays_inside_letterboxed_video_frame_on_9_16_export(self):
+        from modules.video_formats import video_content_rect
+
+        # Landscape 16:9 inside portrait 9:16 fit mode
+        self.assertEqual(video_content_rect((1920, 1080), (1080, 1920), "fit"), (0, 656, 1080, 608))
+        # Portrait 9:16 inside landscape 16:9 fit mode
+        self.assertEqual(video_content_rect((1080, 1920), (1920, 1080), "fit"), (656, 0, 608, 1080))
+        # Fill mode uses the full output canvas
+        self.assertEqual(video_content_rect((1920, 1080), (1080, 1920), "fill"), (0, 0, 1080, 1920))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            logo_path = _write_test_logo(root / "logo.png")
+            processor = VideoProcessor()
+            video, audio, output, frame_path = (
+                str(root / name) for name in ("source.mp4", "voice.wav", "output.mp4", "frame.png")
+            )
+            _run([processor.ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=blue:s=640x360:r=10",
+                  "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", video])
+            _run([processor.ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                  "-t", "1", audio])
+            processor.merge_audio_into_video(
+                video, audio, output, burn_subtitles=False,
+                video_size=(360, 640), video_fit="fit",
+                product_promo=ProductPromoConfig(
+                    enabled=True, image_path=logo_path, position="Top right",
+                    width_pct=20, opacity_pct=100, start=0, end=1,
+                ).to_dict(),
+            )
+            _run([processor.ffmpeg, "-y", "-ss", "0.5", "-i", output, "-frames:v", "1", frame_path])
+            frame = QImage(frame_path)
+            self.assertEqual((frame.width(), frame.height()), (360, 640))
+
+            # Top-right black letterbox bar must remain clean (no logo shifted upward).
+            cx, cy, cw, ch = video_content_rect((640, 360), (360, 640), "fit")
+            self.assertGreater(cy, 150)
+            bar_logo_pixels = sum(
+                frame.pixelColor(x, y).red() > 150
+                for x in range(260, 358, 2) for y in range(2, cy - 4, 2)
+            )
+            self.assertEqual(bar_logo_pixels, 0)
+
+            # Top-right corner of the actual video content rectangle must contain the logo.
+            video_logo_pixels = sum(
+                frame.pixelColor(x, y).red() > 150
+                for x in range(cx + cw - 100, cx + cw, 2) for y in range(cy, cy + 80, 2)
+            )
+            self.assertGreater(video_logo_pixels, 50)
+
+            # Verify margin scales proportionally between preview and export sizes.
+            promo = ProductPromoConfig(position="Top right")
+            px_small, py_small = promo.corner_xy(300, 169, 54, 27)
+            px_large, py_large = promo.corner_xy(1080, 608, 194, 97)
+            self.assertAlmostEqual(py_small / 169, py_large / 608, delta=0.005)
+            self.assertAlmostEqual(px_small / 300, px_large / 1080, delta=0.005)
+
 
 if __name__ == "__main__":
     unittest.main()
