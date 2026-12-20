@@ -137,7 +137,7 @@ def _run(ffmpeg, arguments):
 
 def media_has_audio(ffmpeg, source):
     try:
-        _run(ffmpeg, ["-i", source, "-map", "0:a:0", "-t", ".01", "-f", "null", "-"])
+        _run(ffmpeg, ["-i", source, "-map", "0:a:0", "-t", "0.01", "-f", "null", "-"])
         return True
     except TimelineAudioError:
         return False

@@ -2,7 +2,8 @@
 from PyQt6.QtCore import Qt, QSize, QTimer, QElapsedTimer, QRectF, QPointF, pyqtSignal
 from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QFont, QImage, QLinearGradient
 from PyQt6.QtWidgets import (QFrame, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-                            QLineEdit, QComboBox, QSlider, QCheckBox, QButtonGroup, QDoubleSpinBox, QWidget)
+                            QLineEdit, QComboBox, QSlider, QCheckBox, QButtonGroup, QDoubleSpinBox, QWidget,
+                            QColorDialog)
 from modules.motion_banner import (MotionBannerConfig, TEMPLATES, ANIMATIONS, POSITIONS, PALETTES,
                                    render_banner_frame, banner_geometry, draw_product)
 from modules.overlay_effects import parse_timecode_seconds, format_timecode_hms
@@ -78,6 +79,8 @@ class BannerStudioPanel(QFrame):
         self.image_paths = ()
         self.logo_path = ""
         self.banner_image_path = ""
+        self.banner_video_path = ""
+        self.bg_color = ""
         self.custom_position = (None, None, 0.)
         self.setObjectName("bannerStudioPanel")
         layout = QVBoxLayout(self); layout.setContentsMargins(4, 0, 4, 4); layout.setSpacing(6)
@@ -104,14 +107,66 @@ class BannerStudioPanel(QFrame):
         upload_row.addWidget(upload)
         self.upload_banner_button = QPushButton("Upload Banner")
         self.upload_banner_button.setObjectName("uploadBannerButton")
-        self.upload_banner_button.setToolTip("Choose a finished banner image from this device (PNG, JPG, WebP, BMP).")
+        self.upload_banner_button.setToolTip("Choose a finished banner image or video (PNG, JPG, WebP, BMP, MP4, MOV, MKV, AVI, WebM).")
         self.upload_banner_button.setIcon(timeline_icon("upload", "#eeeeff"))
         self.upload_banner_button.clicked.connect(page.on_upload_finished_banner)
         upload_row.addWidget(self.upload_banner_button)
         upload_row.setSpacing(5)
         upload_row.addStretch()
-        info = QLabel("ⓘ"); info.setToolTip("Upload one product PNG/JPG, or select several for Auto Switch. 3D Rotation animates a flat image."); upload_row.addWidget(info)
+        info = QLabel("ⓘ"); info.setToolTip("Upload a product photo, finished banner image, or animated banner video (auto removes solid blue/green/colored background)."); upload_row.addWidget(info)
         layout.addLayout(upload_row)
+
+        # Background removal controls (shown for uploaded banner images/videos)
+        self.bg_section = QWidget()
+        self.bg_section.setObjectName("bannerBgSection")
+        bg_layout = QVBoxLayout(self.bg_section)
+        bg_layout.setContentsMargins(0, 0, 0, 0)
+        bg_layout.setSpacing(4)
+        bg_top = QHBoxLayout(); bg_top.setSpacing(6)
+        self.bg_remove = BannerSwitch("Remove BG")
+        self.bg_remove.setObjectName("bannerBgRemove")
+        self.bg_remove.setToolTip("Cut out a solid background color (blue/green/black/white/custom) cleanly in preview and export.")
+        bg_top.addWidget(self.bg_remove, 1)
+        self.bg_color_button = QPushButton("")
+        self.bg_color_button.setObjectName("bannerBgColorBtn")
+        self.bg_color_button.setFixedSize(26, 22)
+        self.bg_color_button.setToolTip("Pick background color to remove")
+        self.bg_color_button.clicked.connect(self._pick_bg_color)
+        bg_top.addWidget(self.bg_color_button)
+        self.bg_auto_button = QPushButton("Auto")
+        self.bg_auto_button.setObjectName("bannerBgAutoBtn")
+        self.bg_auto_button.setFixedHeight(22)
+        self.bg_auto_button.setToolTip("Auto-detect dominant background color from edges")
+        self.bg_auto_button.clicked.connect(self._auto_detect_bg_color)
+        bg_top.addWidget(self.bg_auto_button)
+        bg_layout.addLayout(bg_top)
+
+        self.bg_tuning = QWidget()
+        tune_layout = QGridLayout(self.bg_tuning)
+        tune_layout.setContentsMargins(0, 0, 0, 0)
+        tune_layout.setHorizontalSpacing(6); tune_layout.setVerticalSpacing(3)
+        self.bg_similarity = QSlider(Qt.Orientation.Horizontal)
+        self.bg_similarity.setRange(5, 60); self.bg_similarity.setValue(24)
+        self.bg_similarity.setAccessibleName("Background removal strength")
+        self.bg_similarity_badge = QLabel("24%"); self.bg_similarity_badge.setObjectName("bannerValue"); self.bg_similarity_badge.setFixedWidth(40); self.bg_similarity_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tune_layout.addWidget(QLabel("Key"), 0, 0)
+        tune_layout.addWidget(self.bg_similarity, 0, 1)
+        tune_layout.addWidget(self.bg_similarity_badge, 0, 2)
+        self.bg_smoothness = QSlider(Qt.Orientation.Horizontal)
+        self.bg_smoothness.setRange(1, 35); self.bg_smoothness.setValue(12)
+        self.bg_smoothness.setAccessibleName("Background edge smoothness")
+        self.bg_smoothness_badge = QLabel("12%"); self.bg_smoothness_badge.setObjectName("bannerValue"); self.bg_smoothness_badge.setFixedWidth(40); self.bg_smoothness_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tune_layout.addWidget(QLabel("Edge"), 1, 0)
+        tune_layout.addWidget(self.bg_smoothness, 1, 1)
+        tune_layout.addWidget(self.bg_smoothness_badge, 1, 2)
+        self.bg_despill = QCheckBox("Clean edges (remove color fringe)")
+        self.bg_despill.setChecked(True)
+        tune_layout.addWidget(self.bg_despill, 2, 0, 1, 3)
+        bg_layout.addWidget(self.bg_tuning)
+        self.bg_tuning.hide()
+        self.bg_section.hide()
+        layout.addWidget(self.bg_section)
+        self._refresh_bg_color_swatch()
 
         def row(label, widget):
             line = QHBoxLayout(); line.setSpacing(8)
@@ -155,6 +210,10 @@ class BannerStudioPanel(QFrame):
             slider.valueChanged.connect(self.changed)
         self.repeat.valueChanged.connect(self.changed)
         self.enabled.toggled.connect(self.changed); self.avoid.toggled.connect(self.changed)
+        self.bg_remove.toggled.connect(self._on_bg_remove_toggled)
+        self.bg_similarity.valueChanged.connect(self.changed)
+        self.bg_smoothness.valueChanged.connect(self.changed)
+        self.bg_despill.toggled.connect(self.changed)
 
     def config(self):
         return MotionBannerConfig(enabled=self.enabled.isChecked(), template=TEMPLATES[max(0, self.templates.checkedId())],
@@ -164,10 +223,60 @@ class BannerStudioPanel(QFrame):
             start=parse_timecode_seconds(self.start.text()), end=parse_timecode_seconds(self.end.text(), 20),
             repeat_seconds=self.repeat.value() * 60, avoid_subtitles=self.avoid.isChecked(),
             x_ratio=self.custom_position[0], y_ratio=self.custom_position[1], canvas_ratio=self.custom_position[2],
-            banner_image_path=self.banner_image_path).validated()
+            banner_image_path=self.banner_image_path, banner_video_path=self.banner_video_path,
+            bg_remove=self.bg_remove.isChecked(), bg_color=self.bg_color,
+            bg_similarity=self.bg_similarity.value() / 100, bg_smoothness=self.bg_smoothness.value() / 100,
+            bg_despill=self.bg_despill.isChecked()).validated()
 
-    def set_finished_banner(self, path):
+    def _refresh_bg_color_swatch(self):
+        hex_color = self.bg_color if (self.bg_color and QColor(self.bg_color).isValid()) else "#0e36d6"
+        self.bg_color_button.setStyleSheet(
+            f"QPushButton#bannerBgColorBtn {{ background-color: {hex_color}; border: 1px solid #cbd5e1; border-radius: 4px; }}"
+        )
+        self.bg_color_button.setToolTip(f"Background color: {hex_color} (click to change)")
+
+    def _pick_bg_color(self):
+        initial = QColor(self.bg_color) if (self.bg_color and QColor(self.bg_color).isValid()) else QColor("#0e36d6")
+        chosen = QColorDialog.getColor(initial, self, "Select background color to remove")
+        if chosen.isValid():
+            self.bg_color = chosen.name()
+            self._refresh_bg_color_swatch()
+            if not self.bg_remove.isChecked():
+                self.bg_remove.setChecked(True)
+            else:
+                self.changed()
+
+    def _auto_detect_bg_color(self):
+        from modules.motion_banner import detect_background_color, load_banner_video_frame, load_image
+        sample = load_banner_video_frame(self.banner_video_path, 0.0) if self.banner_video_path else load_image(self.banner_image_path)
+        if sample.isNull():
+            return
+        color_hex, _ = detect_background_color(sample)
+        if color_hex:
+            self.bg_color = color_hex
+            self._refresh_bg_color_swatch()
+            self.bg_remove.setChecked(True)
+            self.changed()
+
+    def _on_bg_remove_toggled(self, checked):
+        self.bg_tuning.setVisible(bool(checked))
+        self.changed()
+
+    def _set_template_fields_enabled(self, enabled, tip=""):
+        for field in (self.title, self.phone, self.social, self.benefits, self.banner_logo_button):
+            field.setEnabled(enabled)
+            field.setToolTip(tip)
+
+    def set_finished_banner(self, path, bg_color="", auto_remove=False):
         self.banner_image_path = path
+        self.banner_video_path = ""
+        self.bg_color = bg_color or ("" if not path else self.bg_color)
+        self.bg_remove.blockSignals(True)
+        self.bg_remove.setChecked(bool(path and auto_remove))
+        self.bg_remove.blockSignals(False)
+        self.bg_section.setVisible(bool(path))
+        self.bg_tuning.setVisible(bool(path and auto_remove))
+        self._refresh_bg_color_swatch()
         if not path:
             product = QPixmap(self.image_paths[0]) if self.image_paths else QPixmap()
             self.thumbnail.clear()
@@ -176,10 +285,23 @@ class BannerStudioPanel(QFrame):
             else:
                 self.thumbnail.setPixmap(product.scaled(self.thumbnail.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             self.thumbnail.setToolTip("")
-        for field in (self.title, self.phone, self.social, self.benefits, self.banner_logo_button):
-            field.setEnabled(not bool(path))
-            field.setToolTip("Text and logo are part of the uploaded banner. Choose a template to edit these fields." if path else "")
-        self.upload_banner_button.setToolTip(path or "Choose a finished banner image from this device (PNG, JPG, WebP, BMP).")
+        tip = "Text and logo are part of the uploaded banner. Choose a template to edit these fields." if path else ""
+        self._set_template_fields_enabled(not bool(path), tip)
+        self.upload_banner_button.setToolTip(path or "Choose a finished banner image or video (PNG, JPG, WebP, BMP, MP4, MOV, MKV, AVI, WebM).")
+
+    def set_finished_banner_video(self, path, bg_color="", auto_remove=False):
+        self.banner_image_path = ""
+        self.banner_video_path = path
+        self.bg_color = bg_color
+        self.bg_remove.blockSignals(True)
+        self.bg_remove.setChecked(bool(path and auto_remove))
+        self.bg_remove.blockSignals(False)
+        self.bg_section.setVisible(bool(path))
+        self.bg_tuning.setVisible(bool(path and auto_remove))
+        self._refresh_bg_color_swatch()
+        tip = "This content comes from the uploaded banner video. Choose a template to edit these fields." if path else ""
+        self._set_template_fields_enabled(not bool(path), tip)
+        self.upload_banner_button.setToolTip(path or "Choose a finished banner image or video (PNG, JPG, WebP, BMP, MP4, MOV, MKV, AVI, WebM).")
 
     def use_template(self, *_):
         self.set_finished_banner("")
@@ -187,6 +309,8 @@ class BannerStudioPanel(QFrame):
 
     def changed(self, *_):
         self.speed_badge.setText(f"{self.speed.value() / 100:.1f}×"); self.size_badge.setText(f"{self.size.value()}%")
+        self.bg_similarity_badge.setText(f"{self.bg_similarity.value()}%")
+        self.bg_smoothness_badge.setText(f"{self.bg_smoothness.value()}%")
         self.page._on_banner_changed()
 
     def update_window(self, start, end):

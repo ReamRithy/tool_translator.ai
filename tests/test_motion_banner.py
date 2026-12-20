@@ -284,6 +284,85 @@ class MotionBannerTests(unittest.TestCase):
                         self.assertGreater(color.red(), 200)
                         self.assertLess(color.green(), 30)
 
+    def test_upload_video_banner_auto_keys_blue_background_and_exports_transparent(self):
+        from modules.motion_banner import detect_background_color
+        processor = VideoProcessor()
+        if not processor.ffmpeg:
+            self.skipTest("FFmpeg is unavailable")
+        def run(args):
+            return subprocess.run([processor.ffmpeg, "-v", "error", "-y", *args], check=True, capture_output=True,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+
+        fixture = scrolling.PageScrollingTests(); fixture.setUp()
+        try:
+            fixture.window.resize(1280, 720); fixture.app.processEvents()
+            page = fixture.page; panel = page.banner_panel
+            with tempfile.TemporaryDirectory() as directory:
+                # Create a blue-screen animated banner video with a bright yellow product box in the center.
+                banner_mp4 = os.path.join(directory, "promo_blue.mp4")
+                run([
+                    "-f", "lavfi", "-i", "color=c=0x0e36d6:s=320x180:r=12:d=2",
+                    "-vf", "drawbox=x=110:y=40:w=100:h=100:color=0xffdd00:t=fill",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", banner_mp4,
+                ])
+                # Create a solid red main video and silent audio.
+                main_mp4 = os.path.join(directory, "main_red.mp4")
+                audio_wav = os.path.join(directory, "silence.wav")
+                out_mp4 = os.path.join(directory, "exported.mp4")
+                run(["-f", "lavfi", "-i", "color=c=0xcc1111:s=320x568:r=12:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", main_mp4])
+                run(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "2", audio_wav])
+
+                with patch("ui.subtitle_page.QFileDialog.getOpenFileName", return_value=(banner_mp4, "")):
+                    panel.upload_banner_button.click()
+
+                cfg = page.current_motion_banner()
+                self.assertEqual(cfg.banner_video_path, banner_mp4)
+                self.assertEqual(cfg.banner_image_path, "")
+                self.assertTrue(cfg.enabled)
+                self.assertTrue(cfg.bg_remove)
+                self.assertTrue(panel.bg_section.isVisible())
+                self.assertTrue(panel.bg_tuning.isVisible())
+                self.assertFalse(panel.title.isEnabled())
+                self.assertEqual(MotionBannerConfig.from_dict(cfg.to_dict()), cfg)
+
+                from PyQt6.QtGui import QColor
+                # Verify border-inset detection ignores a thin dark bezel.
+                framed = QImage(200, 120, QImage.Format.Format_RGBA8888)
+                framed.fill(QColor("#0e36d6"))
+                for x in range(200):
+                    framed.setPixelColor(x, 0, Qt.GlobalColor.black)
+                    framed.setPixelColor(x, 119, Qt.GlobalColor.black)
+                det_hex, det_uni = detect_background_color(framed)
+                self.assertGreater(det_uni, 0.9)
+                self.assertIn(det_hex[:3], ("#0d", "#0e", "#0f"))
+
+                # Drag to custom position and export.
+                page._move_banner_preview(0, 0.5, 0.4, 320 / 568)
+                cfg = page.current_motion_banner()
+                self.assertEqual(cfg.position, "Custom (drag)")
+                processor.merge_audio_into_video(main_mp4, audio_wav, out_mp4, normalize_audio=False, motion_banner=cfg.to_dict())
+
+                data = run(["-ss", "1.0", "-i", out_mp4, "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"])
+                frame = QImage.fromData(data)
+                rect = banner_geometry(cfg, 320, 568)
+                # Center of banner must keep the bright yellow product box.
+                center = frame.pixelColor(round(rect.center().x()), round(rect.center().y()))
+                self.assertGreater(center.red(), 190)
+                self.assertGreater(center.green(), 170)
+                self.assertLess(center.blue(), 80)
+                # Inside banner rect near its left edge (where blue screen was) must show the red main video cleanly.
+                removed = frame.pixelColor(round(rect.left() + 20), round(rect.center().y()))
+                self.assertGreater(removed.red(), 150)
+                self.assertLess(removed.blue(), 80)
+
+                # Switching back to a template clears video banner and hides BG controls.
+                panel.templates.button(0).click()
+                self.assertEqual(page.current_motion_banner().banner_video_path, "")
+                self.assertFalse(panel.bg_section.isVisible())
+                self.assertTrue(panel.title.isEnabled())
+        finally:
+            fixture.tearDown()
+
 
 if __name__ == "__main__":
     unittest.main()

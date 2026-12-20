@@ -1356,15 +1356,53 @@ class SubtitlePage(QWidget):
             self._on_banner_changed()
 
     def on_upload_finished_banner(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Upload finished banner", "", "Banner Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        from modules.motion_banner import (
+            detect_background_color, is_video_path, key_background_qimage,
+            load_banner_video_frame, probe_video_info,
+        )
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Upload banner image or video",
+            "",
+            "Banners (Images & Videos) (*.png *.jpg *.jpeg *.webp *.bmp *.mp4 *.mov *.mkv *.avi *.webm *.m4v);;"
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp);;"
+            "Videos (*.mp4 *.mov *.mkv *.avi *.webm *.m4v)",
+        )
         if not path:
+            return
+        panel = self.banner_panel
+        if is_video_path(path):
+            vw, vh, duration = probe_video_info(path)
+            frame = load_banner_video_frame(path, 0.0) if (vw > 0 and vh > 0) else QPixmap().toImage()
+            if vw <= 0 or vh <= 0 or frame.isNull():
+                self._warn("This banner video could not be opened. Choose a valid MP4, MOV, MKV, AVI, or WebM video.")
+                return
+            color_hex, uniformity = detect_background_color(frame)
+            auto_remove = uniformity >= 0.45 and bool(color_hex)
+            panel.set_finished_banner_video(path, bg_color=color_hex, auto_remove=auto_remove)
+            if duration >= 0.5:
+                start_sec = parse_timecode_seconds(panel.start.text(), 0.0)
+                panel.end.blockSignals(True)
+                panel.end.setText(format_timecode_hms(start_sec + duration))
+                panel.end.blockSignals(False)
+            preview = key_background_qimage(frame, color_hex) if auto_remove else frame
+            panel.thumbnail.setPixmap(QPixmap.fromImage(preview).scaled(
+                panel.thumbnail.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            ))
+            panel.thumbnail.setToolTip(path)
+            panel.enabled.setChecked(True)
+            self._on_banner_changed()
+            if auto_remove:
+                self.log(f"Uploaded banner video: {os.path.basename(path)} (auto-removed BG {color_hex})")
+            else:
+                self.log(f"Uploaded banner video: {os.path.basename(path)}")
             return
         pix = QPixmap(path)
         if pix.isNull():
-            self._warn("This banner image could not be opened. Choose a PNG, JPG, WebP or BMP image.")
+            self._warn("This banner image could not be opened. Choose a PNG, JPG, WebP, BMP image or MP4/MOV/WebM video.")
             return
-        panel = self.banner_panel
-        panel.set_finished_banner(path)
+        color_hex, _ = detect_background_color(pix.toImage())
+        panel.set_finished_banner(path, bg_color=color_hex, auto_remove=False)
         panel.thumbnail.setPixmap(pix.scaled(panel.thumbnail.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         panel.thumbnail.setToolTip(path)
         panel.enabled.setChecked(True)

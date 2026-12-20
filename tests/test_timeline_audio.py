@@ -133,6 +133,22 @@ class TimelineAudioTests(unittest.TestCase):
         self.assertGreater(levels[0], .005)
         self.assertAlmostEqual(levels[1] / levels[0], 1, delta=.03)
 
+    def test_export_timeline_video_preserves_original_audio(self):
+        from modules.timeline_audio import media_has_audio
+
+        voiced_video = self.root / "voiced.mp4"
+        _run([self.processor.ffmpeg, "-y", "-i", str(self.video), "-i", str(self.tone),
+              "-c:v", "copy", "-c:a", "aac", "-shortest", str(voiced_video)])
+        self.assertFalse(media_has_audio(self.processor.ffmpeg, str(self.video)))
+        self.assertTrue(media_has_audio(self.processor.ffmpeg, str(voiced_video)))
+
+        output = self.root / "voiced-export.mp4"
+        self.processor.export_timeline_video(str(voiced_video), str(output))
+        decoded = self.root / "voiced-export.wav"
+        _run([self.processor.ffmpeg, "-y", "-i", str(output), "-vn", "-ar", "48000",
+              "-c:a", "pcm_s16le", str(decoded)])
+        self.assertGreater(self.rms(self.samples(decoded), .1, .8), .05)
+
 
 if __name__ == "__main__":
     unittest.main()
