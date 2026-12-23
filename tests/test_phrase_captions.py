@@ -95,13 +95,94 @@ class CaptionPreviewTests(unittest.TestCase):
         for width in (1100, 1700):
             self.fixture.window.resize(width, 800)
             self.fixture.app.processEvents()
-            frame = page.video_widget.content_rect()
+            frame = page.video_widget.content_rect().translated(
+                page.video_widget.x(), page.video_widget.y()
+            )
             box = page.subtitle_overlay.geometry()
             self.assertGreaterEqual(box.left(), frame.left() - 1)
             self.assertLessEqual(box.right(), frame.right() + 1)
             self.assertAlmostEqual(box.center().y(), frame.top() + frame.height() * .79, delta=2)
         page._update_subtitle_overlay(1000)
         self.assertFalse(page.subtitle_overlay.isVisible())
+
+    def test_three_word_chunks_language_switch_and_animation_styles(self):
+        from modules.caption_layout import (
+            CAPTION_LANGUAGES, CAPTION_STYLES, split_caption_chunks,
+        )
+        # English splits strictly 3 words per pop chunk.
+        en_chunks = split_caption_chunks("One two three four five six seven", 0.0, 3.5)
+        self.assertEqual([c.text for c in en_chunks], ["One two three", "four five six", "seven"])
+        # Long unspaced Khmer splits without leaving a trailing dangling coeng (\u17d2).
+        km_chunks = split_caption_chunks("សត្វនាគហោះដែលធ្លាប់កាចសាហាវ ស្រាប់តែការពារក្មេងប្រុសនោះ។", 0.0, 4.0)
+        self.assertGreaterEqual(len(km_chunks), 2)
+        for chunk in km_chunks:
+            self.assertFalse(chunk.text.endswith("\u17d2"))
+
+        page = self.page
+        self.assertEqual(page.caption_language_combo.count(), len(CAPTION_LANGUAGES))
+        self.assertEqual(page.caption_style_combo.count(), len(CAPTION_STYLES))
+        page.subtitle_lines = [SubtitleLine(1, 0.0, 2.0, "One two three four five six", "សួស្តី បងប្អូន ទាំងអស់")]
+        page._refresh_subtitle_table()
+        page._show_dubbed_subtitles = True
+
+        # Switch to English subtitle mode with already-English source_text
+        page.caption_language_combo.setCurrentIndex(page.caption_language_combo.findData("en"))
+        page._update_subtitle_overlay(100)
+        self.assertEqual(page.subtitle_overlay.text(), "One two three")
+        page._update_subtitle_overlay(1500)
+        self.assertEqual(page.subtitle_overlay.text(), "four five six")
+
+        # Chinese source_text triggers automatic English translation and updates overlay + SRT export
+        from unittest.mock import patch
+        from modules.translator import needs_english_translation
+        self.assertTrue(needs_english_translation("一個搶炸的念頭順監自生"))
+        self.assertTrue(needs_english_translation("សួស្តី"))
+        self.assertFalse(needs_english_translation("A thought popped up"))
+        page.subtitle_lines = [SubtitleLine(1, 0.0, 2.0, "一個搶炸的念頭順監自生", "គំនិតចង់ប្លន់ក៏ផុសឡើង")]
+        page._refresh_subtitle_table()
+        with patch.object(page, "_run_task") as mock_task:
+            ready = page._ensure_english_subtitles()
+            self.assertFalse(ready)
+            mock_task.assert_called_once()
+            on_done = mock_task.call_args.kwargs["on_done"]
+            on_done(["A thought of robbing appeared"])
+        self.assertEqual(page.subtitle_lines[0].english_text, "A thought of robbing appeared")
+        page._update_subtitle_overlay(100)
+        self.assertEqual(page.subtitle_overlay.text(), "A thought of")
+        page._update_subtitle_overlay(1500)
+        self.assertEqual(page.subtitle_overlay.text(), "robbing appeared")
+        with tempfile.TemporaryDirectory() as root:
+            srt_en = Path(root) / "en.srt"
+            SubtitleGenerator().export_srt(page.subtitle_lines, str(srt_en), use_khmer=False, use_english=True)
+            self.assertIn("A thought of robbing appeared", srt_en.read_text(encoding="utf-8"))
+
+        # Switch back to Khmer subtitle mode
+        page.subtitle_lines = [SubtitleLine(1, 0.0, 2.0, "One two three four five six", "សួស្តី បងប្អូន ទាំងអស់")]
+        page._refresh_subtitle_table()
+        page.caption_language_combo.setCurrentIndex(page.caption_language_combo.findData("km"))
+        page._update_subtitle_overlay(100)
+        self.assertEqual(page.subtitle_overlay.text(), "សួស្តី បងប្អូន ទាំងអស់")
+
+        # Toggle Burn Subtitles OFF disables both dropdowns cleanly
+        page.chk_burn_subtitles.setChecked(False)
+        self.assertFalse(page.caption_options_widget.isEnabled())
+        page.chk_burn_subtitles.setChecked(True)
+        self.assertTrue(page.caption_options_widget.isEnabled())
+
+        # Every animation style emits valid ASS with rounded dark pill box layer.
+        with tempfile.TemporaryDirectory() as root:
+            lines = [SubtitleLine(1, 0.0, 2.0, "One two three four", "សួស្តី អ្នក ទាំងអស់ គ្នា")]
+            for style_id, _ in CAPTION_STYLES:
+                ass_path = write_phrase_ass(
+                    lines, Path(root) / f"{style_id}.ass", (640, 360), caption_anchor(),
+                    style=style_id, use_khmer=False,
+                )
+                import re
+                content = Path(ass_path).read_text(encoding="utf-8-sig")
+                self.assertIn("KhmerBox", content)
+                self.assertIn("\\p1", content)
+                plain = re.sub(r"\{[^}]*\}", "", content)
+                self.assertIn("One two three", plain)
 
 
 class BurnedPhraseTests(unittest.TestCase):

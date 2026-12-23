@@ -79,7 +79,8 @@ class AutomaticPreviewTests(unittest.TestCase):
 
     def build_video(self, source, audio, output, burn_subtitles=False, progress_cb=None, srt_path=None,
                     normalize_audio=True, preserve_background=False, background_volume=.5, video_masks=None,
-                    dialogue_intervals=None, original_audio_ranges=None):
+                    dialogue_intervals=None, original_audio_ranges=None,
+                    caption_style="rounded_box_pop", caption_language="km"):
         self.events.append("video")
         self.assertEqual(source, self.page.video_path)
         self.assertTrue(Path(audio).is_file())

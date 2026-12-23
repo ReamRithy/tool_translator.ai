@@ -233,7 +233,9 @@ class VideoProcessor:
                                 video_fit="fit", sound_effects=None,
                                 dialogue_intervals=None, original_audio_ranges=None,
                                 duck_background: bool = False,
-                                text_motion=None, product_promo=None, motion_banner=None) -> str:
+                                text_motion=None, product_promo=None, motion_banner=None,
+                                caption_style: str = "rounded_box_pop",
+                                caption_language: str = "km") -> str:
         """
         Mux dubbed audio into the video, optionally burning Khmer subtitles.
 
@@ -350,7 +352,11 @@ class VideoProcessor:
                         anchor = banner_caption_anchor(anchor, instance, *output_size)
                 captions = SubtitleGenerator().parse_srt(srt_path)
                 ass_path = os.path.join(temporary, "captions.ass")
-                write_phrase_ass(captions, ass_path, output_size, anchor)
+                write_phrase_ass(
+                    captions, ass_path, output_size, anchor,
+                    style=caption_style,
+                    use_khmer=(caption_language != "en"),
+                )
                 if not sizing_filters:
                     video_filters.extend([
                         "scale=w='max(2,trunc(iw*sar/2)*2)':h='max(2,trunc(ih/2)*2)'", "setsar=1",
@@ -518,7 +524,8 @@ class VideoProcessor:
 
     def export_timeline_video(self, video_path, out_path, sound_effects=None, progress_cb=None,
                               *, srt_path=None, burn_subtitles=False, video_masks=None,
-                              video_size=None, video_fit="fit", text_motion=None, product_promo=None, motion_banner=None):
+                              video_size=None, video_fit="fit", text_motion=None, product_promo=None, motion_banner=None,
+                              caption_style="rounded_box_pop", caption_language="km"):
         """Render sound editing over original audio, including silent source videos."""
         from modules.timeline_audio import validated_clips, media_has_audio, render_sound_mix
         clips = validated_clips(sound_effects)
@@ -533,6 +540,7 @@ class VideoProcessor:
                 normalize_audio=False, video_masks=video_masks, video_size=video_size,
                 video_fit=video_fit, text_motion=text_motion, product_promo=product_promo,
                 motion_banner=motion_banner,
+                caption_style=caption_style, caption_language=caption_language,
                 progress_cb=progress_cb,
             )
 

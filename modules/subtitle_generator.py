@@ -36,6 +36,7 @@ class SubtitleLine:
     review_status: str = ""
     review_note: str = ""
     measured_duration: float = 0.0
+    english_text: str = ""
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -81,11 +82,18 @@ class SubtitleGenerator:
 
     # ------------------------------------------------------------------ #
     def export_srt(self, lines: List[SubtitleLine], file_path: str, use_khmer: bool = True,
-                   *, limit_to_next_start: bool = False) -> str:
+                   *, limit_to_next_start: bool = False, use_english: bool = False) -> str:
         ordered = sorted(lines, key=lambda line: line.start) if limit_to_next_start else lines
         with open(file_path, "w", encoding="utf-8") as f:
             for index, line in enumerate(ordered):
-                text = line.khmer_text if (use_khmer and line.khmer_text and not line.keep_original_audio) else line.source_text
+                if line.keep_original_audio:
+                    text = line.source_text
+                elif use_english:
+                    text = line.english_text or line.source_text
+                elif use_khmer and line.khmer_text:
+                    text = line.khmer_text
+                else:
+                    text = line.source_text
                 f.write(f"{line.index}\n")
                 end = min(line.end, ordered[index + 1].start) if limit_to_next_start and index + 1 < len(ordered) else line.end
                 f.write(f"{_format_timestamp(line.start)} --> {_format_timestamp(end)}\n")

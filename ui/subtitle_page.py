@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
 )
 
 from modules.speech_to_text import SpeechToText, normalize_model_size, normalize_stt_device
-from modules.translator import Translator
+from modules.translator import Translator, needs_english_translation
 from modules.khmer_text_normalizer import apply_pronunciation_map, normalize_subtitle_text
 from modules.subtitle_quality import (
     audit_subtitle_lines,
@@ -40,7 +40,15 @@ from modules.video_processor import VideoProcessor, SUPPORTED_VIDEO_EXT
 from modules.database_manager import db
 from modules.gemini_handoff import GeminiHandoff, GeminiHandoffError
 from modules.gemini_managed_browser import GeminiManagedBrowser
-from modules.caption_layout import caption_anchor
+from modules.caption_layout import (
+    DEFAULT_CAPTION_LANGUAGE,
+    DEFAULT_CAPTION_STYLE,
+    _needs_tight_join,
+    active_caption_chunk,
+    caption_anchor,
+    normalize_caption_language,
+    normalize_caption_style,
+)
 from modules.overlay_effects import (
     ProductPromoConfig,
     TextMotionConfig,
@@ -130,6 +138,15 @@ class SubtitlePage(QWidget):
         self.player.tracksChanged.connect(lambda: self.player.setActiveSubtitleTrack(-1))
         self.video_widget.frameGeometryChanged.connect(self._on_caption_frame_changed)
         self.chk_burn_subtitles.toggled.connect(self._on_caption_settings_changed)
+        saved_cap_lang = normalize_caption_language(db.get_setting("caption_language", DEFAULT_CAPTION_LANGUAGE))
+        lang_idx = self.caption_language_combo.findData(saved_cap_lang)
+        self.caption_language_combo.setCurrentIndex(max(0, lang_idx))
+        saved_cap_style = normalize_caption_style(db.get_setting("caption_style", DEFAULT_CAPTION_STYLE))
+        style_idx = self.caption_style_combo.findData(saved_cap_style)
+        self.caption_style_combo.setCurrentIndex(max(0, style_idx))
+        self.caption_language_combo.currentIndexChanged.connect(self._on_caption_settings_changed)
+        self.caption_style_combo.currentIndexChanged.connect(self._on_caption_settings_changed)
+        self.caption_options_widget.setEnabled(self.chk_burn_subtitles.isChecked())
         self.chk_auto_detect_speaker.toggled.connect(self._on_auto_detect_speaker_toggled)
         self.chk_auto_detect_speaker.clicked.connect(self._on_auto_detect_speaker_clicked)
         self.voice_combo.currentTextChanged.connect(self._on_voice_settings_changed)
@@ -879,7 +896,12 @@ class SubtitlePage(QWidget):
         path = os.path.join(directory, f"preview_{uuid.uuid4().hex}.mp4")
         srt_path = os.path.splitext(path)[0] + ".srt"
         try:
-            self.subgen.export_srt(self.subtitle_lines, srt_path, use_khmer=True, limit_to_next_start=True)
+            self.subgen.export_srt(
+                self.subtitle_lines, srt_path,
+                use_khmer=(self.caption_language() == "km"),
+                use_english=(self.caption_language() == "en"),
+                limit_to_next_start=True,
+            )
         except (OSError, ValueError) as exc:
             self._warn(f"Could not prepare synchronized preview subtitles: {exc}")
             return
@@ -894,7 +916,7 @@ class SubtitlePage(QWidget):
             extra_kwargs={"burn_subtitles": burn, "srt_path": srt_path, "normalize_audio": False,
                           **self._background_mix_kwargs(), **self._video_mask_kwargs(),
                           **self._video_format_kwargs(), **self._timeline_mix_kwargs(),
-                          **self._overlay_kwargs()},
+                          **self._overlay_kwargs(), **self._caption_kwargs()},
             on_done=self._on_video_preview_done,
             busy_text="Preparing dubbed video preview…",
         )
@@ -1071,17 +1093,107 @@ class SubtitlePage(QWidget):
         elif self.video_path:
             self._load_player(self.video_path)
 
+    def caption_language(self) -> str:
+        if hasattr(self, "caption_language_combo"):
+            return normalize_caption_language(self.caption_language_combo.currentData())
+        return DEFAULT_CAPTION_LANGUAGE
+
+    def caption_style(self) -> str:
+        if hasattr(self, "caption_style_combo"):
+            return normalize_caption_style(self.caption_style_combo.currentData())
+        return DEFAULT_CAPTION_STYLE
+
+    def _caption_kwargs(self) -> dict:
+        return {
+            "caption_style": self.caption_style(),
+            "caption_language": self.caption_language(),
+        }
+
+    def _caption_text_for_line(self, line) -> str:
+        if getattr(line, "keep_original_audio", False):
+            return line.source_text
+        if self.caption_language() == "en":
+            return getattr(line, "english_text", "") or line.source_text or line.khmer_text
+        return line.khmer_text or line.source_text
+
+    def _english_rows_needing_translation(self) -> list[int]:
+        if not self.subtitle_lines or self.translator is None:
+            return []
+        rows = []
+        for idx, line in enumerate(self.subtitle_lines):
+            if getattr(line, "keep_original_audio", False):
+                continue
+            if getattr(line, "english_text", ""):
+                continue
+            candidate = (line.source_text or line.khmer_text or "").strip()
+            if candidate and needs_english_translation(candidate):
+                rows.append(idx)
+        return rows
+
+    def _ensure_english_subtitles(self, on_ready=None) -> bool:
+        """Translate non-English subtitle lines to English when 'Subtitle English' is selected.
+
+        Returns True if ready immediately, False if a background translation job was started.
+        """
+        if self.caption_language() != "en":
+            return True
+        pending_rows = self._english_rows_needing_translation()
+        if not pending_rows:
+            return True
+        if self._worker is not None:
+            return False
+        texts = [(self.subtitle_lines[i].source_text or self.subtitle_lines[i].khmer_text or "").strip()
+                 for i in pending_rows]
+        source_lang = Translator.normalize_source_lang(self.detected_language or "auto")
+
+        def _apply_english(translated):
+            updated = 0
+            for row_idx, en_text in zip(pending_rows, translated):
+                if row_idx < len(self.subtitle_lines) and en_text and not needs_english_translation(en_text):
+                    self.subtitle_lines[row_idx].english_text = en_text
+                    updated += 1
+            self._ready_preview_signature = None
+            self._preview_video_path = None
+            if hasattr(self, "player"):
+                self._update_subtitle_overlay(self.player.position())
+            self.log(f"Translated {updated}/{len(pending_rows)} subtitle line(s) to English.")
+            if on_ready is not None:
+                on_ready()
+
+        self._run_task(
+            self.translator.translate_to_english_batch, texts,
+            on_done=_apply_english,
+            busy_text="Translating subtitles to English…",
+            extra_kwargs={"source_lang": source_lang},
+        )
+        return False
+
     def _update_subtitle_overlay(self, position_ms):
         text = ""
+        chunk = None
+        word_idx = -1
+        position = position_ms / 1000.0
         if self._show_dubbed_subtitles and self._subtitle_starts:
-            position = position_ms / 1000.0
             index = bisect.bisect_right(self._subtitle_starts, position) - 1
             if index >= 0:
                 line = self._subtitle_order[index]
                 if line.start <= position < line.end:
-                    text = line.source_text if line.keep_original_audio else (line.khmer_text or line.source_text)
-        if self.subtitle_overlay.text() != text:
-            self.subtitle_overlay.setText(text)
+                    full_text = self._caption_text_for_line(line)
+                    chunk, word_idx = active_caption_chunk(full_text, line.start, line.end, position)
+                    if chunk is not None:
+                        text = chunk.text
+                        tight = _needs_tight_join(full_text, chunk.words)
+                        self.subtitle_overlay.set_caption_state(
+                            text,
+                            style_id=self.caption_style(),
+                            anim_elapsed=max(0.0, position - chunk.start),
+                            chunk_duration=max(0.05, chunk.end - chunk.start),
+                            words=chunk.words,
+                            active_word_index=word_idx,
+                            tight_join=tight,
+                        )
+        if not text and self.subtitle_overlay.text():
+            self.subtitle_overlay.setText("")
         self.subtitle_overlay.setVisible(bool(text))
 
     def _on_caption_frame_changed(self):
@@ -1104,7 +1216,19 @@ class SubtitlePage(QWidget):
         self._ready_preview_signature = None
         self._preview_video_path = None
         self._exported_video_path = None
-        self.log("Subtitle setting updated. Preview Dubbed and Export Video use phrase-timed Khmer captions over Blur.")
+        enabled = self.chk_burn_subtitles.isChecked()
+        if hasattr(self, "caption_options_widget"):
+            self.caption_options_widget.setEnabled(enabled)
+        lang = self.caption_language()
+        style = self.caption_style()
+        db.save_setting("caption_language", lang)
+        db.save_setting("caption_style", style)
+        if hasattr(self, "player"):
+            self._update_subtitle_overlay(self.player.position())
+        lang_label = "English" if lang == "en" else "Khmer"
+        self.log(f"Subtitle setting updated ({lang_label}, style: {style}).")
+        if enabled and lang == "en":
+            self._ensure_english_subtitles()
 
     def _current_dub_signature(self):
         try:
@@ -1117,10 +1241,12 @@ class SubtitlePage(QWidget):
                 info = os.stat(path)
                 return [os.path.abspath(path), info.st_size, info.st_mtime_ns]
             payload = [file_signature(self.video_path),
-                       [[line.start, line.end, line.source_text, line.khmer_text, line.keep_original_audio, file_signature(path)]
+                       [[line.start, line.end, line.source_text, line.khmer_text, getattr(line, "english_text", ""),
+                         line.keep_original_audio, file_signature(path)]
                         for line, path in zip(self.subtitle_lines, paths)],
                        self._background_mix_kwargs(), self._video_mask_kwargs(),
                        self._video_format_kwargs(), self.chk_burn_subtitles.isChecked(),
+                       self._caption_kwargs(),
                        self._timeline_mix_kwargs(),
                        self._overlay_kwargs(),
                        [file_signature(clip.source) for clip in self.timeline.sound_clips]]
@@ -1184,13 +1310,18 @@ class SubtitlePage(QWidget):
         if self.subtitle_lines:
             srt_path = os.path.splitext(path)[0] + ".srt"
             try:
-                self.subgen.export_srt(self.subtitle_lines, srt_path, use_khmer=True, limit_to_next_start=True)
+                self.subgen.export_srt(
+                    self.subtitle_lines, srt_path,
+                    use_khmer=(self.caption_language() == "km"),
+                    use_english=(self.caption_language() == "en"),
+                    limit_to_next_start=True,
+                )
             except (OSError, ValueError) as exc:
                 self._warn(f"Could not prepare subtitles: {exc}")
                 return
             self._preview_files.add(srt_path)
             burn = self.chk_burn_subtitles.isChecked()
-            captions = {"srt_path": srt_path, "burn_subtitles": burn}
+            captions = {"srt_path": srt_path, "burn_subtitles": burn, **self._caption_kwargs()}
             if burn:
                 self._burned_caption_paths.add(os.path.abspath(path))
         self._run_task(
@@ -1802,11 +1933,23 @@ class SubtitlePage(QWidget):
             return
 
         # Auto-export SRT alongside the video for subtitle burning
+        if self.chk_burn_subtitles.isChecked() and self.caption_language() == "en" and self._english_rows_needing_translation():
+            self._ensure_english_subtitles(on_ready=lambda: self._start_export_video(out_path))
+            return
+        self._start_export_video(out_path)
+
+    def _start_export_video(self, out_path: str):
+        dubbed_audio = getattr(self, "_dubbed_audio_path", None)
         srt_path = None
         if self.subtitle_lines:
             srt_path = os.path.splitext(out_path)[0] + "_subtitles.srt"
             try:
-                self.subgen.export_srt(self.subtitle_lines, srt_path, use_khmer=True, limit_to_next_start=True)
+                self.subgen.export_srt(
+                    self.subtitle_lines, srt_path,
+                    use_khmer=(self.caption_language() == "km"),
+                    use_english=(self.caption_language() == "en"),
+                    limit_to_next_start=True,
+                )
                 self.log(f"SRT exported for burn-in: {srt_path}")
             except Exception as exc:
                 self._warn(f"Could not write synchronized subtitles: {exc}")
@@ -1826,6 +1969,7 @@ class SubtitlePage(QWidget):
             **self._video_format_kwargs(),
             **self._timeline_mix_kwargs(),
             **self._overlay_kwargs(),
+            **self._caption_kwargs(),
         )
         self._run_task(
             fn, *([self.video_path, dubbed_audio, out_path] if dubbed_audio else [self.video_path, out_path]),
@@ -2488,6 +2632,8 @@ class SubtitlePage(QWidget):
         self.chk_preserve_background.setEnabled(enabled)
         self.chk_preserve_original_gaps.setEnabled(enabled and self.chk_preserve_background.isChecked())
         self.chk_burn_subtitles.setEnabled(enabled)
+        if hasattr(self, "caption_options_widget"):
+            self.caption_options_widget.setEnabled(enabled and self.chk_burn_subtitles.isChecked())
         self.chk_auto_detect_speaker.setEnabled(enabled)
         self.background_volume_spin.setEnabled(enabled and self.chk_preserve_background.isChecked())
         for control in (self.chk_video_masks, self.btn_video_masks, self.btn_export_masked):

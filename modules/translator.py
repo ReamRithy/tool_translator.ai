@@ -121,6 +121,68 @@ def _needs_translation(text: str) -> bool:
     return any(c.isalpha() and not "\u1780" <= c <= "\u17ff" for c in text)
 
 
+def needs_english_translation(text: str) -> bool:
+    """True when text contains non-Latin scripts (Chinese, Khmer, Japanese, Korean, Thai, etc.)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    for ch in raw:
+        code = ord(ch)
+        if (
+            0x1780 <= code <= 0x17FF  # Khmer
+            or 0x3040 <= code <= 0x30FF  # Japanese Kana
+            or 0x3400 <= code <= 0x4DBF  # CJK Ext A
+            or 0x4E00 <= code <= 0x9FFF  # CJK Unified
+            or 0xAC00 <= code <= 0xD7AF  # Korean Hangul
+            or 0x0E00 <= code <= 0x0E7F  # Thai
+            or 0x0400 <= code <= 0x04FF  # Cyrillic
+            or 0x0600 <= code <= 0x06FF  # Arabic
+        ):
+            return True
+    return False
+
+
+def _gemini_translate_to_english_batch(texts: List[str], source_lang: str, api_key: str) -> List[str]:
+    client = _get_gemini_client(api_key)
+    if client is None:
+        raise RuntimeError("Install google-genai and set a Gemini API key in Settings.")
+    prompt = (
+        f"Translate each subtitle line from {source_lang} into natural, concise spoken English "
+        "suitable for short video subtitles. Detect the source language if auto. "
+        "Return a translations array of {id, text} objects, one per input, keeping exact IDs.\n"
+        + json.dumps([{"id": i, "text": text} for i, text in enumerate(texts)], ensure_ascii=False)
+    )
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=(
+                "You are a professional subtitle translator. Output ONLY concise, natural English "
+                "dialogue translations matching the exact meaning. Do not add notes or romanization."
+            ),
+            temperature=0.1,
+            max_output_tokens=16384,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            response_mime_type="application/json",
+            response_schema=_RESPONSE_SCHEMA,
+        ),
+    )
+    candidates = response.candidates or []
+    if not candidates or str(candidates[0].finish_reason).split(".")[-1] != "STOP":
+        raise ValueError("Gemini English translation response was blocked or incomplete.")
+    payload = json.loads(response.text or "")
+    if not isinstance(payload, dict) or not isinstance(payload.get("translations"), list):
+        raise ValueError("Gemini returned an invalid translation structure.")
+    results = [""] * len(texts)
+    for row in payload["translations"]:
+        if isinstance(row, dict) and isinstance(row.get("id"), int) and 0 <= row["id"] < len(texts):
+            if isinstance(row.get("text"), str):
+                results[row["id"]] = _clean(row["text"])
+    if any(not r for r in results):
+        raise ValueError("Gemini returned incomplete English translations.")
+    return results
+
+
 def _normalize_source_lang(code: Optional[str]) -> str:
     code = (code or "auto").strip().lower() or "auto"
     return _SOURCE_LANG_MAP.get(code, code)
@@ -569,6 +631,7 @@ class Translator:
         self.target_lang = target_lang
         self._gemini_key = _load_gemini_key_from_db()
         self._cache = OrderedDict()
+        self._english_cache = OrderedDict()
         self._cache_lock = RLock()
         self.last_engine = ""
         self.last_warning = ""
@@ -581,6 +644,7 @@ class Translator:
         self._gemini_key = key.strip()
         with self._cache_lock:
             self._cache.clear()
+            self._english_cache.clear()
         self.last_engine = self.last_warning = ""
 
     normalize_source_lang = staticmethod(_normalize_source_lang)
@@ -612,6 +676,74 @@ class Translator:
         if not result:
             raise TranslationError("Translation failed. " + (self.last_warning or "Check your internet connection and try again."))
         return detected, result
+
+    def translate_to_english_batch(self, texts: List[str], source_lang: str = "auto",
+                                   progress_cb: Optional[Callable[[str], None]] = None) -> List[str]:
+        """Translate subtitle lines to English using Gemini (fast batch) with Google Translate fallback."""
+        if not self._gemini_key:
+            self._gemini_key = _load_gemini_key_from_db()
+        key = self._gemini_key
+        src = _normalize_source_lang(source_lang)
+        notify = progress_cb or (lambda _msg: None)
+        cleaned = [(t or "").strip() for t in texts]
+        results = list(cleaned)
+        pending: list[tuple[int, str]] = []
+        for idx, text in enumerate(cleaned):
+            if not text or not needs_english_translation(text):
+                continue
+            cache_key = (src, text)
+            with self._cache_lock:
+                cached = self._english_cache.get(cache_key)
+            if cached:
+                results[idx] = cached
+            else:
+                pending.append((idx, text))
+        if not pending:
+            return results
+
+        # Deduplicate while keeping index mapping so identical lines translate once.
+        groups: dict[str, list[int]] = {}
+        for idx, text in pending:
+            groups.setdefault(text, []).append(idx)
+        unique_texts = list(groups.keys())
+        translated_map: dict[str, str] = {}
+        total = len(unique_texts)
+
+        if key and _HAS_GEMINI:
+            batch_size = 40
+            for start in range(0, total, batch_size):
+                batch = unique_texts[start:start + batch_size]
+                notify(f"Translating subtitles to English {min(start + len(batch), total)}/{total}…")
+                try:
+                    out = _gemini_translate_to_english_batch(batch, src, key)
+                    for src_text, en_text in zip(batch, out):
+                        if en_text:
+                            translated_map[src_text] = en_text
+                except Exception as exc:
+                    self.last_warning = _gemini_failure_reason(exc)
+                    break
+
+        remaining = [t for t in unique_texts if t not in translated_map]
+        if remaining and _HAS_GOOGLE_TRANSLATE:
+            done = len(translated_map)
+            for text in remaining:
+                done += 1
+                notify(f"Translating subtitles to English {done}/{total}…")
+                try:
+                    en_text = _google_translate_request(text, src, "en")
+                    if en_text:
+                        translated_map[text] = en_text
+                except Exception as exc:
+                    self.last_warning = str(exc)
+
+        with self._cache_lock:
+            for src_text, en_text in translated_map.items():
+                self._english_cache[(src, src_text)] = en_text
+                if len(self._english_cache) > 5000:
+                    self._english_cache.popitem(last=False)
+                for idx in groups[src_text]:
+                    results[idx] = en_text
+        return results
 
     def translate_batch(self, texts: List[str], source_lang: str = "auto",
                         progress_cb: Optional[Callable[[str], None]] = None,

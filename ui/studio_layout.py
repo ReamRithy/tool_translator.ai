@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from modules.overlay_effects import PROMO_POSITIONS
+from modules.caption_layout import CAPTION_LANGUAGES, CAPTION_STYLES
 from modules.speech_to_text import MODEL_SIZES, SOURCE_LANGUAGES
 from modules.voice_catalog import available_voices
 from ui.caption_overlay import CaptionOverlay
@@ -658,6 +659,32 @@ def build_studio_ui(page):
     page.chk_burn_subtitles.setProperty("switch", True)
     voice_layout.addWidget(page.chk_auto_detect_speaker)
     voice_layout.addWidget(page.chk_burn_subtitles)
+    caption_opts = QWidget()
+    caption_opts.setObjectName("captionBurnOptions")
+    caption_grid = QGridLayout(caption_opts)
+    caption_grid.setContentsMargins(20, 2, 0, 0)
+    caption_grid.setHorizontalSpacing(8)
+    caption_grid.setVerticalSpacing(6)
+    lbl_lang = QLabel("Language")
+    lbl_lang.setFixedWidth(68)
+    page.caption_language_combo = QComboBox()
+    page.caption_language_combo.setObjectName("captionLanguageCombo")
+    page.caption_language_combo.setAccessibleName("Burn subtitle language")
+    for label_text, code in CAPTION_LANGUAGES:
+        page.caption_language_combo.addItem(label_text, code)
+    caption_grid.addWidget(lbl_lang, 0, 0)
+    caption_grid.addWidget(page.caption_language_combo, 0, 1)
+    lbl_style = QLabel("Style")
+    lbl_style.setFixedWidth(68)
+    page.caption_style_combo = QComboBox()
+    page.caption_style_combo.setObjectName("captionStyleCombo")
+    page.caption_style_combo.setAccessibleName("Subtitle animation style")
+    for style_id, label_text in CAPTION_STYLES:
+        page.caption_style_combo.addItem(label_text, style_id)
+    caption_grid.addWidget(lbl_style, 1, 0)
+    caption_grid.addWidget(page.caption_style_combo, 1, 1)
+    page.caption_options_widget = caption_opts
+    voice_layout.addWidget(caption_opts)
     voice_layout.addStretch()
     inspector_stack.addWidget(voice)
 
