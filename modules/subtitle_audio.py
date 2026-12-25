@@ -9,14 +9,14 @@ import subprocess
 import tempfile
 import wave
 
-from modules.audio_continuity import append_pcm, append_silence, trim_outer_silence
+from modules.audio_continuity import append_pcm, append_silence, compact_dead_silence, trim_outer_silence
 
 SAMPLE_RATE = 48000
 PREPARE_WORKERS = 4
 # Fit automatically by default. Callers can still supply an explicit limit.
 MAX_SYNC_TEMPO = None
 FAST_SYNC_TEMPO = 2.5
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 class SubtitleSyncError(RuntimeError):
@@ -81,9 +81,9 @@ def _prepare(source, digest, directory, ffmpeg):
             _run(ffmpeg, ["-i", source, "-vn", "-ar", SAMPLE_RATE, "-ac", "1", "-c:a", "pcm_s16le", decoded])
         try:
             trim_outer_silence(decoded, trimmed)
+            compact_dead_silence(trimmed, destination)
         except (ValueError, OSError, wave.Error) as exc:
             raise SubtitleSyncError("The voice clip has no usable audio. Generate the line again.") from exc
-        os.replace(trimmed, destination)
     return destination
 
 

@@ -235,7 +235,9 @@ class VideoProcessor:
                                 duck_background: bool = False,
                                 text_motion=None, product_promo=None, motion_banner=None,
                                 caption_style: str = "rounded_box_pop",
-                                caption_language: str = "km") -> str:
+                                caption_language: str = "km",
+                                caption_position=None,
+                                caption_ref_ratio=None) -> str:
         """
         Mux dubbed audio into the video, optionally burning Khmer subtitles.
 
@@ -341,15 +343,29 @@ class VideoProcessor:
                 return p.replace("\\", "/").replace(":", "\\:")
 
             if will_burn:
-                from modules.caption_layout import caption_anchor, write_phrase_ass
+                from modules.caption_layout import (
+                    caption_anchor, manual_caption_anchor, normalize_caption_position,
+                    project_caption_position, write_phrase_ass,
+                )
                 from modules.subtitle_generator import SubtitleGenerator
                 source_size = self.get_display_size(video_path)
                 output_size = tuple(video_size) if video_size else source_size
-                anchor = caption_anchor(masks, source_size, output_size, video_fit)
-                if motion_banner:
-                    from modules.motion_banner import MotionBannerConfig, banner_caption_anchor, banner_instances
-                    for instance in banner_instances(MotionBannerConfig.from_dict(motion_banner)):
-                        anchor = banner_caption_anchor(anchor, instance, *output_size)
+                custom_pos = project_caption_position(
+                    caption_position,
+                    source_size=source_size,
+                    output_size=output_size,
+                    video_fit=video_fit,
+                    ref_ratio=caption_ref_ratio,
+                )
+                if custom_pos is not None:
+                    # User dragged the subtitle to a custom spot: honor it without auto-shifting.
+                    anchor = manual_caption_anchor(*custom_pos)
+                else:
+                    anchor = caption_anchor(masks, source_size, output_size, video_fit)
+                    if motion_banner:
+                        from modules.motion_banner import MotionBannerConfig, banner_caption_anchor, banner_instances
+                        for instance in banner_instances(MotionBannerConfig.from_dict(motion_banner)):
+                            anchor = banner_caption_anchor(anchor, instance, *output_size)
                 captions = SubtitleGenerator().parse_srt(srt_path)
                 ass_path = os.path.join(temporary, "captions.ass")
                 write_phrase_ass(
@@ -525,7 +541,8 @@ class VideoProcessor:
     def export_timeline_video(self, video_path, out_path, sound_effects=None, progress_cb=None,
                               *, srt_path=None, burn_subtitles=False, video_masks=None,
                               video_size=None, video_fit="fit", text_motion=None, product_promo=None, motion_banner=None,
-                              caption_style="rounded_box_pop", caption_language="km"):
+                              caption_style="rounded_box_pop", caption_language="km",
+                              caption_position=None, caption_ref_ratio=None):
         """Render sound editing over original audio, including silent source videos."""
         from modules.timeline_audio import validated_clips, media_has_audio, render_sound_mix
         clips = validated_clips(sound_effects)
@@ -541,6 +558,7 @@ class VideoProcessor:
                 video_fit=video_fit, text_motion=text_motion, product_promo=product_promo,
                 motion_banner=motion_banner,
                 caption_style=caption_style, caption_language=caption_language,
+                caption_position=caption_position, caption_ref_ratio=caption_ref_ratio,
                 progress_cb=progress_cb,
             )
 

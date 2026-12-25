@@ -158,3 +158,16 @@ class VideoPlaybackTests(unittest.TestCase):
         self.assertEqual(self.page.video_widget.videoSink().videoSize().height(), 320)
         self.assertEqual(self.page.subtitle_overlay.text(), "សាកល្បង")
         self.assertTrue(self.page.subtitle_overlay.isVisible())
+
+    def test_mute_button_and_volume_slider_sync_and_unmute_on_volume_raise(self):
+        self.page.audio_output.setMuted(True)
+        self.assertTrue(self.page.btn_mute.isChecked())
+        self.assertIn("Unmute", self.page.btn_mute.toolTip())
+        self.page.volume_slider.setValue(0)
+        self.page.volume_slider.setValue(75)
+        self.assertFalse(self.page.audio_output.isMuted())
+        self.assertFalse(self.page.btn_mute.isChecked())
+        self.assertAlmostEqual(self.page.audio_output.volume(), 0.75, delta=0.02)
+        self.start()
+        self.page._on_player_tracks_changed()
+        self.assertEqual(self.page.player.activeAudioTrack(), 0)

@@ -184,7 +184,8 @@ def fill_prompt(connection, prompt, cancel, notify, timeout=300):
     focus = _editor_expression(helper, """
         if (dom.text(editor)) return {kind: 'draft'};
         dom.focusEnd(document, editor);
-        return {kind: 'focused', focused: document.activeElement === editor};
+        const active = document.activeElement;
+        return {kind: 'focused', focused: active === editor || (!!active && editor.contains(active))};
     """)
     verify = _editor_expression(helper, """
         const expected = """ + json.dumps(prompt, ensure_ascii=False) + """;
@@ -282,6 +283,9 @@ class GeminiManagedBrowser:
     def response(self):
         with self._lock:
             return self._response
+
+    def is_alive(self):
+        return not self._cancel.is_set() and self._thread.is_alive()
 
     def start_batch(self, request_id, prompt):
         """Reuse this session's tab; interrupt a previous clipboard-completed batch."""

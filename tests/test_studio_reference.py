@@ -167,3 +167,42 @@ class ReferenceStudioTests(unittest.TestCase):
             mock_msg.return_value.exec.assert_called_once()
         self.assertEqual(self.page.task_progress_bar.value(), 35)
         self.assertEqual(self.page.task_progress_bar.property("progressState"), "error")
+
+    def test_voice_tab_only_console_log_tracks_errors_and_filters(self):
+        self.fixture.window.resize(1280, 720)
+        self.fixture.window.show()
+        self.fixture.app.processEvents()
+
+        # Visible ONLY on the Voice tab (index 0)
+        self.page.inspector_tabs.setCurrentIndex(0)
+        self.fixture.app.processEvents()
+        self.assertTrue(self.page.voice_console_box.isVisible())
+        for idx in range(1, self.page.inspector_tabs.count()):
+            self.page.inspector_tabs.setCurrentIndex(idx)
+            self.fixture.app.processEvents()
+            self.assertFalse(self.page.voice_console_box.isVisible())
+        self.page.inspector_tabs.setCurrentIndex(0)
+        self.fixture.app.processEvents()
+
+        # Tracks info, retry warnings, and errors with badge count + Errors-only filter
+        self.page._clear_voice_log()
+        self.assertEqual(self.page.voice_log_error_badge.text(), "0 errors")
+        self.page.log("Generating Khmer AI voices...")
+        self.page.log("Line 4: Speech retry (2/3)")
+        self.page.log("Voice failed on line 7: connection timeout")
+        self.assertEqual(self.page.voice_log_error_badge.text(), "1 error")
+        self.assertEqual(self.page.voice_log_error_badge.property("logState"), "error")
+        plain = self.page.voice_log_console.toPlainText()
+        self.assertIn("Generating Khmer AI voices", plain)
+        self.assertIn("Speech retry", plain)
+        self.assertIn("Voice failed on line 7", plain)
+
+        self.page.btn_voice_log_errors.setChecked(True)
+        filtered = self.page.voice_log_console.toPlainText()
+        self.assertNotIn("Generating Khmer AI voices", filtered)
+        self.assertIn("Speech retry", filtered)
+        self.assertIn("Voice failed on line 7", filtered)
+
+        self.page._clear_voice_log()
+        self.assertEqual(self.page.voice_log_error_badge.text(), "0 errors")
+        self.assertEqual(self.page.voice_log_console.toPlainText(), "")

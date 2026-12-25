@@ -57,6 +57,8 @@ class VoxPocketTests(unittest.TestCase):
         synthesize(model, {"text": "សួស្តី", "reference": str(self.reference),
                            "transcript": self.profile["reference_text"], "output": str(output)})
         self.assertEqual(model.generate.call_args.kwargs["prompt_text"], self.profile["reference_text"])
+        self.assertEqual(model.generate.call_args.kwargs["cfg_value"], 2.0)
+        self.assertEqual(model.generate.call_args.kwargs["inference_timesteps"], 20)
         self.assertFalse(model.generate.call_args.kwargs["normalize"])
         self.assertFalse(model.generate.call_args.kwargs["denoise"])
         with wave.open(str(output), "rb") as audio:
@@ -203,6 +205,32 @@ for line in sys.stdin:
         export_clone(src, dst, speed=0.9)
         with wave.open(str(dst), "rb") as wav:
             self.assertEqual(wav.getframerate(), 44100)
+
+    def test_clarity_mastering_preserves_format_and_lifts_presence(self):
+        from modules.voxpocket import apply_clarity_mastering
+        sr = 44100
+        t = np.arange(sr // 2) / sr
+        sig = (0.25 * np.sin(2 * np.pi * 280 * t) + 0.08 * np.sin(2 * np.pi * 3200 * t) + 0.04 * np.sin(2 * np.pi * 7000 * t))
+        pcm = (sig * 32767).astype("<i2")
+        src = self.root / "dull.wav"
+        dst = self.root / "clear.wav"
+        with wave.open(str(src), "wb") as wav:
+            wav.setparams((1, 2, sr, 0, "NONE", "not compressed"))
+            wav.writeframes(pcm.tobytes())
+        apply_clarity_mastering(src, dst)
+        with wave.open(str(dst), "rb") as wav:
+            self.assertEqual((wav.getframerate(), wav.getnchannels(), wav.getsampwidth()), (sr, 1, 2))
+            out_frames = wav.getnframes()
+            out = np.frombuffer(wav.readframes(out_frames), dtype="<i2").astype(np.float32) / 32768.0
+        self.assertEqual(out_frames, sr // 2)
+        in_spec = np.abs(np.fft.rfft(sig))
+        out_spec = np.abs(np.fft.rfft(out))
+        freqs = np.fft.rfftfreq(len(sig), 1.0 / sr)
+        low_in = in_spec[np.argmin(np.abs(freqs - 280))]
+        low_out = out_spec[np.argmin(np.abs(freqs - 280))]
+        hi_in = in_spec[np.argmin(np.abs(freqs - 3200))]
+        hi_out = out_spec[np.argmin(np.abs(freqs - 3200))]
+        self.assertGreater(hi_out / low_out, hi_in / low_in)
 
 
 if __name__ == "__main__":

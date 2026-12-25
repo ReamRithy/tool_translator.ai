@@ -28,8 +28,8 @@ CACHE_DIR = Path(AUDIO_DIR) / "subtitle_cache"
 CACHE_VERSION = 3
 MAX_WORKERS = 8
 DEFAULT_WORKERS = 8
-INITIAL_EDGE_WORKERS = 4
-REAL_EDGE_MAX_WORKERS = 4
+INITIAL_EDGE_WORKERS = 6
+REAL_EDGE_MAX_WORKERS = 6
 KIRI_WORKERS = 2
 
 _cache_locks = weakref.WeakValueDictionary()
@@ -101,7 +101,8 @@ def _cache_key(text, voice_label, speed, pitch, engine, mode, api_key, rejected_
 
 
 def _write_single_clip(tts, text, voice_label, speed, pitch, path: Path, ext: str, force: bool, notify,
-                       request_concurrency=1, base_cache_path: Optional[Path] = None) -> bool:
+                       request_concurrency=1, base_cache_path: Optional[Path] = None,
+                       split_on_interrupted: bool = False) -> bool:
     lock = _cache_lock(path)
     with lock:
         if not force and _usable_audio(path):
@@ -118,7 +119,11 @@ def _write_single_clip(tts, text, voice_label, speed, pitch, path: Path, ext: st
                 if _usable_audio(temp_path):
                     temp_path.replace(path)
                     return True
-            with speech_request_budget(max_attempts=1, max_concurrency=request_concurrency):
+            with speech_request_budget(
+                max_attempts=1,
+                max_concurrency=request_concurrency,
+                split_on_interrupted=split_on_interrupted,
+            ):
                 if isinstance(tts, TextToSpeech):
                     tts.generate(text, voice_label, speed, pitch, str(temp_path), notify, measure_duration=False)
                 else:
@@ -174,7 +179,7 @@ def generate_voice_batch(
 
     custom_policy = retry_policy is not None
     policy = retry_policy or VoiceRetryPolicy()
-    interrupted_max_attempts = policy.max_attempts if custom_policy else max(policy.max_attempts, 6)
+    interrupted_max_attempts = policy.max_attempts if custom_policy else min(policy.max_attempts, 3)
     try:
         worker_cap = int(max_workers) if max_workers is not None else DEFAULT_WORKERS
     except (TypeError, ValueError):
@@ -305,8 +310,8 @@ def generate_voice_batch(
                     return False
                 if not custom_policy and isinstance(tts, TextToSpeech) and "edge-tts" in engines and len(active) > 0:
                     since_last = monotonic() - last_submit_at
-                    if since_last < 0.18:
-                        sleep(0.18 - since_last)
+                    if since_last < 0.04:
+                        sleep(0.04 - since_last)
                 item = queue.pop(0)
                 text, label, cache_path, ext, _, row_speed, base_path = item
                 attempts_by_path[str(cache_path)] = attempts_by_path.get(str(cache_path), 0) + 1
@@ -319,10 +324,13 @@ def generate_voice_batch(
                     )
                     notify(f"Line {item[4][0] + 1}: Retrying missing speech ({attempt_no}/{limit_attempts})…")
                 last_submit_at = monotonic()
+                # Recover Edge 1006 phrase drops transparently via Khmer-safe split on attempt 1+
+                # in real runs (custom_policy tests keep explicit batch-level retry behavior).
+                use_split = not custom_policy and isinstance(tts, TextToSpeech) and "edge-tts" in engines
                 fut = pool.submit(
                     _write_single_clip, tts, text, label, row_speed, pitch, cache_path, ext, force,
                     lambda msg, line_no=item[4][0] + 1: notify(f"Line {line_no}: {msg}"),
-                    max(1, worker_cap // max_pool), base_path,
+                    max(1, worker_cap // max_pool), base_path, use_split,
                 )
                 active[fut] = item
                 return True
@@ -396,10 +404,10 @@ def generate_voice_batch(
                                         result.errors[idx] = message
                                         result.attempts[idx] = attempt_no
                                     continue
-                                if consecutive_interrupted >= 3:
+                                if consecutive_interrupted >= 6:
                                     previous_limit = adaptive_limit
                                     adaptive_limit = max(2, adaptive_limit - 1)
-                                    backoff = min(6.0, 0.8 * (consecutive_interrupted - 2))
+                                    backoff = min(1.5, 0.35 * (consecutive_interrupted - 5))
                                     cooldown_until = max(cooldown_until, monotonic() + backoff)
                                     if adaptive_limit < previous_limit:
                                         notify(f"Speech recovery: adjusting to {adaptive_limit} parallel request(s)…")

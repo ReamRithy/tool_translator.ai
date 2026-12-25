@@ -1,7 +1,11 @@
 /* Fill every row, retain existing drafts, and leave submission to the user's Enter. */
 globalThis.KhmerGeminiDOM = {
   text(editor) {
-    return (editor.value ?? editor.innerText ?? editor.textContent ?? "").replace(/\r\n?/g, "\n").trim();
+    return (editor.value ?? editor.innerText ?? editor.textContent ?? "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/[\u200b-\u200d\ufeff]/g, "")
+      .replace(/\u00a0/g, " ")
+      .trim();
   },
   matchesPrompt(editor, prompt) {
     // Chromium can render a blank paragraph as two visual newlines. Normalize

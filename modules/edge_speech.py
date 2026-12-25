@@ -29,7 +29,7 @@ MAX_ATTEMPTS = 2
 CHUNK_CONCURRENCY = 8
 CONNECT_TIMEOUT_SEC = 4
 RECEIVE_TIMEOUT_SEC = 8
-SAVE_TIMEOUT_SEC = 14
+SAVE_TIMEOUT_SEC = 12
 
 
 class EdgeSpeechError(RuntimeError):
@@ -89,14 +89,92 @@ def split_speech_text(text, max_bytes=MAX_REQUEST_BYTES):
     return chunks
 
 
-def _recovery_chunks(text):
+def _khmer_clusters(text):
+    clusters = []
+    for ch in text:
+        if clusters and (unicodedata.category(ch).startswith("M") or clusters[-1].endswith("\u17d2")):
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+    return clusters
+
+
+_KHMER_SPLIT_WORDS = (
+    "ប៉ុន្តែ", "ដោយសារ", "ប្រសិន", "បន្ទាប់", "ស្រាប់តែ", "ជាមួយ",
+    "ដើម្បី", "ភ្លាម", "រហូត", "កំពុង", "ព្រោះ", "ហើយ", "ដែល",
+    "ត្រូវ", "របស់", "ក្នុង", "និង", "បាន", "មិន", "ដោយ", "ក៏",
+    "នៅ", "ពី", "ទៅ",
+)
+
+
+def _split_phrase_halves(text):
+    """Split a phrase into two intact halves (preferring spaces or Khmer word boundaries)."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    words = text.split()
+    if len(words) >= 2:
+        mid_chars = len(text) / 2.0
+        best_idx, best_diff, acc = 1, float("inf"), 0
+        for i, word in enumerate(words[:-1], 1):
+            acc += len(word) + 1
+            diff = abs(acc - mid_chars)
+            if diff < best_diff:
+                best_diff = diff
+                best_idx = i
+        left = " ".join(words[:best_idx]).strip()
+        right = " ".join(words[best_idx:]).strip()
+        if left and right:
+            return [left, right]
+    # Prefer common Khmer connector/word boundaries near the middle before falling back
+    # to orthographic cluster halving, so words stay intact for natural pronunciation.
+    mid_pos = len(text) / 2.0
+    best_pos, best_dist = None, float("inf")
+    min_pos = max(2, int(len(text) * 0.22))
+    max_pos = min(len(text) - 2, int(len(text) * 0.78))
+    for marker in _KHMER_SPLIT_WORDS:
+        start = min_pos
+        while True:
+            idx = text.find(marker, start, max_pos + len(marker))
+            if idx == -1 or idx >= max_pos:
+                break
+            dist = abs(idx - mid_pos)
+            if dist < best_dist:
+                best_dist = dist
+                best_pos = idx
+            start = idx + 1
+    if best_pos is not None:
+        left = text[:best_pos].strip()
+        right = text[best_pos:].strip()
+        if (left and right
+                and right[0] != "\u17d2"
+                and not unicodedata.category(right[0]).startswith("M")
+                and any(unicodedata.category(c)[0] in "LN" for c in left)
+                and any(unicodedata.category(c)[0] in "LN" for c in right)):
+            return [left, right]
+    clusters = _khmer_clusters(text)
+    if len(clusters) < 4:
+        return []
+    mid = len(clusters) // 2
+    left = "".join(clusters[:mid]).strip()
+    right = "".join(clusters[mid:]).strip()
+    if (left and right
+            and any(unicodedata.category(c)[0] in "LN" for c in left)
+            and any(unicodedata.category(c)[0] in "LN" for c in right)):
+        return [left, right]
+    return []
+
+
+def _recovery_chunks(text, *, allow_small=False):
     sentences = [p for p in split_sentences(text) if any(unicodedata.category(c)[0] in "LN" for c in p)]
     if len(sentences) > 1:
         return sentences
     size = len(escape(text).encode("utf-8"))
-    if size <= MIN_REQUEST_BYTES:
-        return []
-    return split_speech_text(text, RECOVERY_REQUEST_BYTES if size > RECOVERY_REQUEST_BYTES else MIN_REQUEST_BYTES)
+    if size > MIN_REQUEST_BYTES:
+        return split_speech_text(text, RECOVERY_REQUEST_BYTES if size > RECOVERY_REQUEST_BYTES else MIN_REQUEST_BYTES)
+    if allow_small:
+        return _split_phrase_halves(text)
+    return []
 
 
 def _classify_error(exc, voice, attempt):
@@ -189,21 +267,26 @@ async def _save_part(text, voice, rate, destination, notify, pitch="+0Hz", semap
         await _run_attempts()
 
 
-async def _save_phrase_tree(phrase, voice, rate, pitch, temp, name, notify, semaphore):
+async def _save_phrase_tree(phrase, voice, rate, pitch, temp, name, notify, semaphore, depth=0):
     part = temp / f"{name}.mp3"
+    budget = current_speech_budget()
     try:
         await _save_part(phrase, voice, rate, part, notify, pitch, semaphore=semaphore)
         return [part]
     except EdgeSpeechError as exc:
-        if exc.failure_kind != "no_audio":
+        can_split_no_audio = exc.failure_kind == "no_audio"
+        can_split_interrupted = bool(exc.interrupted) and (
+            (budget is not None and budget.split_on_interrupted) or (budget is None and depth >= 0)
+        )
+        if not (can_split_no_audio or can_split_interrupted) or depth >= 3:
             raise
-        smaller = _recovery_chunks(phrase)
+        smaller = _recovery_chunks(phrase, allow_small=can_split_interrupted)
         if len(smaller) < 2:
             raise
         notify("Recovering passage in shorter phrases…")
         tasks = [
             asyncio.create_task(
-                _save_phrase_tree(sub, voice, rate, pitch, temp, f"{name}_{idx:05d}", notify, semaphore)
+                _save_phrase_tree(sub, voice, rate, pitch, temp, f"{name}_{idx:05d}", notify, semaphore, depth + 1)
             )
             for idx, sub in enumerate(smaller)
         ]
@@ -225,7 +308,7 @@ def _prepare_part_wav(args):
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        trim_outer_silence(decoded, joined)
+        trim_outer_silence(decoded, joined, guard_ms=22, threshold=80)
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
         raise EdgeSpeechError("Could not prepare a complete speech passage for joining.") from exc
     return joined

@@ -184,6 +184,45 @@ class CaptionPreviewTests(unittest.TestCase):
                 plain = re.sub(r"\{[^}]*\}", "", content)
                 self.assertIn("One two three", plain)
 
+    def test_custom_dragged_caption_position_persists_and_resets(self):
+        page = self.page
+        stage = page.subtitle_overlay.parentWidget()
+        page.subtitle_lines = [SubtitleLine(1, 0.0, 2.0, "hello", "សួស្តី")]
+        page._refresh_subtitle_table()
+        page._show_dubbed_subtitles = True
+        image = QImage(640, 360, QImage.Format.Format_RGB32)
+        image.fill(0xff204090)
+        page.video_widget._receive_frame(QVideoFrame(image))
+        page._update_subtitle_overlay(500)
+        self.assertEqual(page.caption_position_label.text(), "Auto (drag)")
+        self.assertNotIn("caption_position", page._caption_kwargs())
+
+        # Drag into the bottom black letterbox bar (0.35, 0.90) on the 9:16 canvas.
+        page.subtitle_overlay.positionDragged.emit(0.35, 0.90)
+        page.subtitle_overlay.positionCommitted.emit(0.35, 0.90)
+        self.assertEqual(page.caption_position_label.text(), "X 35%, Y 90%")
+        self.assertEqual(page._caption_kwargs()["caption_position"], (0.35, 0.90))
+        canvas = page.video_widget.geometry()
+        pill_center_y = page.subtitle_overlay.geometry().top() + page.subtitle_overlay._pill_rect.center().y()
+        self.assertAlmostEqual(pill_center_y, canvas.top() + canvas.height() * 0.90, delta=6)
+
+        # Reset returns to Auto.
+        page.btn_reset_caption_pos.click()
+        self.assertEqual(page.caption_position_label.text(), "Auto (drag)")
+        self.assertIsNone(stage.caption_custom_pos)
+        self.assertNotIn("caption_position", page._caption_kwargs())
+
+    def test_project_caption_position_fixes_9x16_preview_to_16x9_export(self):
+        from modules.caption_layout import project_caption_position
+        # Same aspect (9:16 preview -> 9:16 export): exact pixel preserved (including black bars).
+        same = project_caption_position((0.518, 0.85), (1280, 720), (1080, 1920), "fit", ref_ratio=9 / 16)
+        self.assertAlmostEqual(same[0], 0.518, delta=0.001)
+        self.assertAlmostEqual(same[1], 0.85, delta=0.001)
+        # Dragged to bottom edge of 16:9 video inside 9:16 preview (y=0.642) -> Original 16:9 export (y~0.949).
+        remapped = project_caption_position((0.518, 0.642), (1280, 720), (1280, 720), "fit", ref_ratio=9 / 16)
+        self.assertAlmostEqual(remapped[0], 0.518, delta=0.005)
+        self.assertAlmostEqual(remapped[1], 0.949, delta=0.01)
+
 
 class BurnedPhraseTests(unittest.TestCase):
     def setUp(self):
@@ -242,6 +281,34 @@ class BurnedPhraseTests(unittest.TestCase):
             self.processor.export_timeline_video(self.source, output, srt_path=self.srt, burn_subtitles=burn)
             pixels = self.pixels(output, .5, (640, 360))
             self.assertEqual(bool(np.all(pixels > 220, axis=2).any()), burn)
+
+    def test_burned_subtitle_honors_custom_dragged_position_in_letterbox_bar(self):
+        output = str(self.root / "custom_pos.mp4")
+        self.processor.merge_audio_into_video(
+            self.source, self.audio, output, srt_path=self.srt, burn_subtitles=True,
+            video_size=(360, 640), normalize_audio=False,
+            caption_position=(0.50, 0.14),
+        )
+        pixels = self.pixels(output, .5, (360, 640))
+        ys, xs = np.where(np.all(pixels > 220, axis=2))
+        self.assertGreater(len(ys), 0)
+        self.assertAlmostEqual(float(ys.mean()), 640 * 0.14, delta=16)
+        self.assertAlmostEqual(float(xs.mean()), 360 * 0.50, delta=24)
+
+    def test_burned_subtitle_projects_9x16_preview_drag_to_16x9_export(self):
+        output = str(self.root / "projected_pos.mp4")
+        self.processor.merge_audio_into_video(
+            self.source, self.audio, output, srt_path=self.srt, burn_subtitles=True,
+            normalize_audio=False, caption_style="karaoke_gold",
+            caption_position=(0.50, 0.642), caption_ref_ratio=9 / 16,
+        )
+        pixels = self.pixels(output, .5, (640, 360))
+        # karaoke_gold renders the active word in gold (#ffd84d) and inactive words in white.
+        bright = (pixels[:, :, 0] > 200) & (pixels[:, :, 1] > 180)
+        ys, _ = np.where(bright)
+        self.assertGreater(len(ys), 0)
+        # Should sit near the bottom edge (~0.949 * 360 = 342px), NOT middle (~0.642 * 360 = 231px).
+        self.assertAlmostEqual(float(ys.mean()), 360 * 0.949, delta=18)
 
 
 if __name__ == "__main__":

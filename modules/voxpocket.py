@@ -22,9 +22,68 @@ FINETUNED_DIR = MODEL_DIR / "finetuned"
 RUNTIME_DIR = ROOT / ".cache" / "voxpocket_runtime"
 RUNTIME_PYTHON = RUNTIME_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 WORKER_SCRIPT = ROOT / "scripts/voxpocket_worker.py"
-CACHE_VERSION = "voxpocket-voxcpm2.0.3-cfg2-10steps-clarity-v3"
+CACHE_VERSION = "voxpocket-voxcpm2.0.3-cfg2-20steps-clarity-v4"
+# Gentle broadcast clarity EQ tuned for narrowband Khmer clone recordings:
+# removes sub-rumble and low-mid mud while adding consonant presence and air
+# without altering speaking rate, pitch, or speaker identity.
+CLARITY_AUDIO_FILTER = (
+    "highpass=f=80,"
+    "equalizer=f=280:t=q:w=1.2:g=-2.0,"
+    "equalizer=f=3200:t=q:w=1.0:g=3.0,"
+    "treble=g=2.5:f=6000,"
+    "alimiter=limit=0.89:level=0"
+)
+# Studio-crisp references (already rich above 5 kHz) only need rumble cut + safety limiting
+# so their natural tone and emotion stay intact without harsh sibilance.
+TRANSPARENT_AUDIO_FILTER = "highpass=f=80,alimiter=limit=0.89:level=0"
 MODEL_FILES = ("config.json", "model.safetensors", "audiovae.pth", "tokenizer.json", "tokenizer_config.json")
 _CHECKPOINT_RE = re.compile(r"^[0-9a-f]{64}$")
+_REF_BRIGHTNESS_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def reference_needs_clarity_boost(sample_path, threshold_pct: float = 1.0) -> bool:
+    """Return True when a reference WAV lacks high-frequency air (5–12 kHz < threshold_pct)."""
+    try:
+        import numpy as np
+        path = Path(sample_path)
+        st = path.stat()
+        key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+        if key in _REF_BRIGHTNESS_CACHE:
+            return _REF_BRIGHTNESS_CACHE[key]
+        with wave.open(str(path), "rb") as wf:
+            if wf.getsampwidth() != 2 or wf.getnchannels() != 1:
+                return True
+            sr = wf.getframerate()
+            raw = wf.readframes(min(wf.getnframes(), sr * 10))
+        y = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        nfft, hop = 2048, 512
+        win = np.hanning(nfft)
+        mag = np.zeros(nfft // 2 + 1, dtype=np.float64)
+        for i in range(0, max(0, len(y) - nfft), hop):
+            fr = y[i:i + nfft]
+            if float(np.sqrt(np.mean(fr * fr))) > 0.01:
+                mag += np.abs(np.fft.rfft(fr * win)) ** 2
+        total = float(mag.sum())
+        if total <= 1e-12:
+            return True
+        freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+        hi_pct = float(mag[(freqs >= 5000) & (freqs < 12000)].sum() / total * 100.0)
+        needs = hi_pct < threshold_pct
+        _REF_BRIGHTNESS_CACHE[key] = needs
+        return needs
+    except Exception:
+        return True
+
+
+def apply_clarity_mastering(src_path, dst_path, *, boost_clarity: bool = True):
+    """Apply subtle clarity EQ for dull references, or transparent limiting for crisp ones."""
+    from modules.voice_cloning import _run_ffmpeg
+    af = CLARITY_AUDIO_FILTER if boost_clarity else TRANSPARENT_AUDIO_FILTER
+    _run_ffmpeg([
+        "-y", "-i", str(src_path), "-af", af,
+        "-c:a", "pcm_s16le", str(dst_path),
+    ])
+    return str(dst_path)
 
 
 class VoxPocketError(VoiceCloningError):

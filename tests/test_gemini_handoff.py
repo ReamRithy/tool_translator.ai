@@ -443,6 +443,39 @@ class GeminiClipboardTests(unittest.TestCase):
             self.page._on_gemini_link("paste")
         self.assertEqual(self.page.subtitle_lines[0].khmer_text, "សួស្តី")
 
+    def test_pending_row_in_first_batch_still_allows_advancing_to_line_101(self):
+        self.many_lines(115)
+        self.page.on_translate_with_gemini()
+        browser = self.mocks[5].return_value
+        first = response(self.page._gemini_handoff)
+        first["translations"][41]["khmer_text"] = ""
+        browser.response = json.dumps(first, ensure_ascii=False)
+        self.page._check_gemini_bridge()
+        self.assertEqual(self.page._gemini_batch_index, 0)
+        self.assertEqual(self.page.subtitle_lines[0].khmer_text, "សួស្តី")
+        self.assertEqual(self.page.subtitle_lines[41].khmer_text, "មុន")
+        self.assertIn("next_batch", self.page.gemini_status_label.text())
+        self.assertIn("101–115", self.page.gemini_status_label.text())
+        # Clicking next_batch sends rows 101-115 immediately into Gemini.
+        self.page._on_gemini_link("next_batch")
+        self.assertEqual(self.page._gemini_batch_index, 1)
+        self.assertEqual(len(self.page._gemini_handoff.rows), 15)
+        self.assertEqual(self.page._gemini_handoff.rows[0].index, 1100)
+        self.assertEqual(browser.start_batch.call_count, 1)
+
+    def test_dead_browser_bridge_is_recreated_for_next_batch(self):
+        self.many_lines(105)
+        self.page.on_translate_with_gemini()
+        first_browser = self.mocks[5].return_value
+        first_browser.is_alive.return_value = False
+        first_browser.state = ("manual_copy", "")
+        self.page._gemini_candidate = json.dumps(response(self.page._gemini_handoff))
+        self.page._process_gemini_clipboard()
+        self.assertEqual(self.page._gemini_batch_index, 1)
+        self.assertEqual(len(self.page._gemini_handoff.rows), 5)
+        first_browser.close.assert_called_once()
+        self.assertEqual(self.mocks[5].call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

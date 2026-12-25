@@ -12,13 +12,14 @@ background QThread (see ui/worker.py) so the UI never freezes.
 import os
 import re
 import html
+import math
 import uuid
 import bisect
 import hashlib
 import json
 from PyQt6.QtCore import Qt, QUrl, QTimer, QTime
 from PyQt6.QtGui import QDesktopServices, QPixmap
-from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 from PyQt6.QtWidgets import (
     QWidget, QPushButton, QTableWidgetItem, QFileDialog, QMessageBox, QApplication,
     QInputDialog, QDialog,
@@ -47,6 +48,7 @@ from modules.caption_layout import (
     active_caption_chunk,
     caption_anchor,
     normalize_caption_language,
+    normalize_caption_position,
     normalize_caption_style,
 )
 from modules.overlay_effects import (
@@ -70,6 +72,8 @@ class SubtitlePage(QWidget):
         self._worker = None
         self._task_progress_percent = 0
         self._task_duration_hint = 0.0
+        self._voice_log_entries = []
+        self._voice_log_error_count = 0
         self._preview_video_path = None
         self._pending_preview_path = None
         self._preview_files = set()
@@ -123,8 +127,13 @@ class SubtitlePage(QWidget):
         self.video_proc = VideoProcessor()
 
         self.player = QMediaPlayer()
-        self.audio_output = QAudioOutput()
+        self._media_devices = QMediaDevices(self)
+        default_output = QMediaDevices.defaultAudioOutput()
+        self.audio_output = QAudioOutput(default_output) if not default_output.isNull() else QAudioOutput()
+        self.audio_output.setVolume(1.0)
+        self.audio_output.setMuted(False)
         self.player.setAudioOutput(self.audio_output)
+        self._media_devices.audioOutputsChanged.connect(self._sync_audio_output_device)
 
         self._build_ui()
         self.player.positionChanged.connect(self._update_subtitle_overlay)
@@ -135,7 +144,7 @@ class SubtitlePage(QWidget):
         self.player.playbackStateChanged.connect(self._on_player_state_changed)
         self.player.errorOccurred.connect(self._on_player_error)
         self.player.sourceChanged.connect(lambda _: self.video_widget.clear())
-        self.player.tracksChanged.connect(lambda: self.player.setActiveSubtitleTrack(-1))
+        self.player.tracksChanged.connect(self._on_player_tracks_changed)
         self.video_widget.frameGeometryChanged.connect(self._on_caption_frame_changed)
         self.chk_burn_subtitles.toggled.connect(self._on_caption_settings_changed)
         saved_cap_lang = normalize_caption_language(db.get_setting("caption_language", DEFAULT_CAPTION_LANGUAGE))
@@ -146,6 +155,13 @@ class SubtitlePage(QWidget):
         self.caption_style_combo.setCurrentIndex(max(0, style_idx))
         self.caption_language_combo.currentIndexChanged.connect(self._on_caption_settings_changed)
         self.caption_style_combo.currentIndexChanged.connect(self._on_caption_settings_changed)
+        self._caption_custom_pos, self._caption_custom_ref_ratio = self._load_saved_caption_position()
+        stage = self.subtitle_overlay.parentWidget()
+        stage.caption_custom_pos = self._caption_custom_pos
+        stage.caption_custom_ref_ratio = self._caption_custom_ref_ratio
+        self._update_caption_position_label()
+        self.subtitle_overlay.positionDragged.connect(self._on_caption_position_dragged)
+        self.subtitle_overlay.positionCommitted.connect(self._on_caption_position_committed)
         self.caption_options_widget.setEnabled(self.chk_burn_subtitles.isChecked())
         self.chk_auto_detect_speaker.toggled.connect(self._on_auto_detect_speaker_toggled)
         self.chk_auto_detect_speaker.clicked.connect(self._on_auto_detect_speaker_clicked)
@@ -195,18 +211,81 @@ class SubtitlePage(QWidget):
     # ================================================================== #
     # Logging helper
     # ================================================================== #
+    def _format_log_html(self, timestamp: str, message: str, level: str) -> str:
+        if level == "error":
+            color, mark = "#ff6f86", "✕"
+        elif level == "warn":
+            color, mark = "#ffd166", "!"
+        elif level == "done":
+            color, mark = "#00dfb2", "✓"
+        else:
+            color, mark = "#a777ff", "›"
+        return (
+            f'<p style="margin: 2px 0 4px 0"><span style="color:{color}">{mark}</span>'
+            f' <span style="color:#8f9bb0">[{timestamp}]</span>'
+            f' {html.escape(message)}</p>'
+        )
+
+    def _update_voice_log_badge(self):
+        if not hasattr(self, "voice_log_error_badge"):
+            return
+        count = self._voice_log_error_count
+        self.voice_log_error_badge.setText(f"{count} {'error' if count == 1 else 'errors'}")
+        state = "error" if count > 0 else "clean"
+        if self.voice_log_error_badge.property("logState") != state:
+            self.voice_log_error_badge.setProperty("logState", state)
+            self.voice_log_error_badge.style().unpolish(self.voice_log_error_badge)
+            self.voice_log_error_badge.style().polish(self.voice_log_error_badge)
+
+    def _refresh_voice_log_view(self, *_):
+        if not hasattr(self, "voice_log_console"):
+            return
+        errors_only = hasattr(self, "btn_voice_log_errors") and self.btn_voice_log_errors.isChecked()
+        self.voice_log_console.clear()
+        for timestamp, message, level in self._voice_log_entries:
+            if errors_only and level not in ("error", "warn"):
+                continue
+            self.voice_log_console.append(self._format_log_html(timestamp, message, level))
+        sb = self.voice_log_console.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _copy_voice_log(self):
+        if hasattr(self, "voice_log_console"):
+            QApplication.clipboard().setText(self.voice_log_console.toPlainText())
+
+    def _clear_voice_log(self):
+        self._voice_log_entries = []
+        self._voice_log_error_count = 0
+        if hasattr(self, "voice_log_console"):
+            self.voice_log_console.clear()
+        self._update_voice_log_badge()
+
     def log(self, message: str):
         lowered = message.lower()
-        failed = any(word in lowered for word in ("error", "failed", "failure"))
-        completed = any(word in lowered for word in ("completed", "complete", "saved", "loaded"))
-        color = "#ff6f86" if failed else "#00dfb2" if completed else "#a777ff"
-        mark = "✕" if failed else "✓" if completed else "›"
+        failed = any(word in lowered for word in ("error", "failed", "failure", "exception"))
+        warned = not failed and any(word in lowered for word in ("retry", "warning", "unavailable", "deferred", "recovering", "timed out"))
+        completed = not failed and not warned and any(word in lowered for word in ("completed", "complete", "saved", "loaded", "ready"))
+        level = "error" if failed else "warn" if warned else "done" if completed else "info"
+        color = "#ff6f86" if failed else "#ffd166" if warned else "#00dfb2" if completed else "#a777ff"
+        mark = "✕" if failed else "!" if warned else "✓" if completed else "›"
         timestamp = QTime.currentTime().toString("HH:mm:ss")
         self.log_console.append(
             f'<p style="margin: 6px 0 12px 0"><span style="color:{color}">{mark}</span>'
             f' &nbsp;<span style="color:#aeb7c4">[{timestamp}]</span>'
             f' &nbsp;{html.escape(message)}</p>'
         )
+        self._voice_log_entries.append((timestamp, message, level))
+        if len(self._voice_log_entries) > 1000:
+            self._voice_log_entries = self._voice_log_entries[-1000:]
+        if failed:
+            self._voice_log_error_count += 1
+            self._update_voice_log_badge()
+        if hasattr(self, "voice_log_console"):
+            errors_only = hasattr(self, "btn_voice_log_errors") and self.btn_voice_log_errors.isChecked()
+            if not errors_only or level in ("error", "warn"):
+                self.voice_log_console.append(self._format_log_html(timestamp, message, level))
+                sb = self.voice_log_console.verticalScrollBar()
+                sb.setValue(sb.maximum())
         self.status_label.setText(message[:120])
         if hasattr(self.window(), "statusBar"):
             self.window().statusBar().showMessage(message[:160])
@@ -430,7 +509,12 @@ class SubtitlePage(QWidget):
         prompt = handoff.prompt(glossary=term.glossary) if term.glossary else handoff.prompt()
         QApplication.clipboard().setText(prompt)
         try:
-            if self._gemini_bridge and self._gemini_bridge.state[0] == "error":
+            bridge_alive = (
+                self._gemini_bridge is not None
+                and self._gemini_bridge.state[0] != "error"
+                and getattr(self._gemini_bridge, "is_alive", lambda: True)()
+            )
+            if self._gemini_bridge and not bridge_alive:
                 self._close_gemini_bridge()
             if self._gemini_bridge:
                 self._gemini_bridge.start_batch(handoff.request_id, prompt)
@@ -454,19 +538,43 @@ class SubtitlePage(QWidget):
 
     def _set_gemini_waiting_status(self, message):
         self.gemini_status_label.show()
+        next_link = ""
         if self._gemini_handoff:
             offset = sum(len(batch.rows) for batch in self._gemini_batches[:self._gemini_batch_index])
+            end_row = offset + len(self._gemini_handoff.rows)
+            total_rows = len(self._gemini_expected.rows)
             message = (f"កញ្ចប់ {self._gemini_batch_index + 1}/{len(self._gemini_batches)} "
-                       f"· បន្ទាត់ {offset + 1}–{offset + len(self._gemini_handoff.rows)}"
-                       f"/{len(self._gemini_expected.rows)}៖ " + message)
+                       f"· បន្ទាត់ {offset + 1}–{end_row}"
+                       f"/{total_rows}៖ " + message)
+            if self._gemini_batch_index + 1 < len(self._gemini_batches):
+                next_batch = self._gemini_batches[self._gemini_batch_index + 1]
+                next_start = end_row + 1
+                next_end = end_row + len(next_batch.rows)
+                next_link = f'<a href="next_batch">កញ្ចប់បន្ទាប់ ({next_start}–{next_end})</a>'
         self.gemini_status_label.setToolTip(message)
-        self.gemini_status_label.setText(
-            html.escape(message) + ' <a href="paste">បញ្ចូលពី Clipboard</a> · <a href="setup">ជំនួយ Gemini</a> · <a href="manual">បើក Gemini ផ្ទាល់</a> · <a href="cancel">បោះបង់</a>'
-        )
+        links = []
+        if next_link:
+            links.append(next_link)
+        links.extend((
+            '<a href="paste">បញ្ចូលពី Clipboard</a>',
+            '<a href="setup">ជំនួយ Gemini</a>',
+            '<a href="manual">បើក Gemini ផ្ទាល់</a>',
+            '<a href="cancel">បោះបង់</a>',
+        ))
+        self.gemini_status_label.setText(html.escape(message) + " " + " · ".join(links))
         self._update_editor_height()
 
+    def _advance_gemini_batch(self):
+        if not self._gemini_handoff or self._gemini_batch_index + 1 >= len(self._gemini_batches):
+            return
+        self._gemini_expected = GeminiHandoff.from_lines(self.subtitle_lines)
+        self._gemini_batch_index += 1
+        self._start_gemini_batch()
+
     def _on_gemini_link(self, link):
-        if link == "cancel":
+        if link == "next_batch":
+            self._advance_gemini_batch()
+        elif link == "cancel":
             self._cancel_gemini_handoff()
             self.gemini_status_label.setText(
                 'បានបោះបង់ការរង់ចាំ។ <a href="paste">បញ្ចូលពី Clipboard</a> · <a href="setup">ជំនួយ Gemini</a>'
@@ -984,12 +1092,40 @@ class SubtitlePage(QWidget):
             "• Or click 'Export Video' to create the full dubbed video."
         )
 
+    def _sync_audio_output_device(self):
+        """Follow Windows default audio output (speakers / headphones / Bluetooth)."""
+        default_device = QMediaDevices.defaultAudioOutput()
+        if not default_device.isNull() and self.audio_output.device() != default_device:
+            self.audio_output.setDevice(default_device)
+        if hasattr(self, "timeline") and hasattr(self.timeline, "audio_preview"):
+            self.timeline.audio_preview.sync_device()
+
+    def _ensure_active_audio_track(self):
+        tracks = self.player.audioTracks()
+        active = self.player.activeAudioTrack()
+        if isinstance(tracks, (list, tuple)) and tracks and isinstance(active, int) and active < 0:
+            self.player.setActiveAudioTrack(0)
+
+    def _on_player_tracks_changed(self):
+        self.player.setActiveSubtitleTrack(-1)
+        self._ensure_active_audio_track()
+
+    def _toggle_preview_playback(self):
+        if self.player.isPlaying():
+            self.player.pause()
+        else:
+            self._sync_audio_output_device()
+            self._ensure_active_audio_track()
+            self.player.play()
+
     def _load_player(self, path: str):
         """Load a media file into the player and start playback."""
+        self._sync_audio_output_device()
         url = QUrl.fromLocalFile(os.path.abspath(path))
         self.no_video_label.setText(f"Loading: {os.path.basename(path)}")
         self.no_video_label.setStyleSheet("color:#8ea0bb; font-size:11px;")
         self.player.setSource(url)
+        self._ensure_active_audio_track()
         self._show_dubbed_subtitles = (
             bool(self.subtitle_lines) and os.path.abspath(path) not in self._burned_caption_paths
         )
@@ -1104,10 +1240,102 @@ class SubtitlePage(QWidget):
         return DEFAULT_CAPTION_STYLE
 
     def _caption_kwargs(self) -> dict:
-        return {
+        options = {
             "caption_style": self.caption_style(),
             "caption_language": self.caption_language(),
         }
+        if getattr(self, "_caption_custom_pos", None) is not None:
+            options["caption_position"] = self._caption_custom_pos
+            if getattr(self, "_caption_custom_ref_ratio", None):
+                options["caption_ref_ratio"] = self._caption_custom_ref_ratio
+        return options
+
+    def _current_preview_canvas_ratio(self) -> float | None:
+        rect = self.video_widget.geometry() if hasattr(self, "video_widget") else None
+        if rect is not None and rect.width() > 0 and rect.height() > 0:
+            return round(rect.width() / rect.height(), 6)
+        return None
+
+    def _load_saved_caption_position(self):
+        raw_x = db.get_setting("caption_custom_x", "")
+        raw_y = db.get_setting("caption_custom_y", "")
+        if not raw_x or not raw_y:
+            return None, None
+        pos = normalize_caption_position((raw_x, raw_y))
+        if pos is None:
+            return None, None
+        raw_ref = db.get_setting("caption_custom_ref_ratio", "")
+        ref_ratio = None
+        if raw_ref:
+            try:
+                val = float(raw_ref)
+                if math.isfinite(val) and 0.2 <= val <= 5.0:
+                    ref_ratio = val
+            except ValueError:
+                pass
+        return pos, ref_ratio
+
+    def _update_caption_position_label(self):
+        if not hasattr(self, "caption_position_label"):
+            return
+        pos = getattr(self, "_caption_custom_pos", None)
+        if pos is None:
+            self.caption_position_label.setText("Auto (drag)")
+            if hasattr(self, "btn_reset_caption_pos"):
+                self.btn_reset_caption_pos.setEnabled(False)
+        else:
+            self.caption_position_label.setText(f"X {round(pos[0] * 100)}%, Y {round(pos[1] * 100)}%")
+            if hasattr(self, "btn_reset_caption_pos"):
+                self.btn_reset_caption_pos.setEnabled(True)
+
+    def _on_caption_position_dragged(self, x: float, y: float):
+        pos = normalize_caption_position((x, y))
+        if pos is None:
+            return
+        ref_ratio = self._current_preview_canvas_ratio()
+        self._caption_custom_pos = pos
+        self._caption_custom_ref_ratio = ref_ratio
+        stage = self.subtitle_overlay.parentWidget()
+        stage.caption_custom_pos = pos
+        stage.caption_custom_ref_ratio = ref_ratio
+        self._update_caption_position_label()
+        stage.update_captions()
+
+    def _on_caption_position_committed(self, x: float, y: float):
+        pos = normalize_caption_position((x, y))
+        if pos is None:
+            return
+        ref_ratio = self._current_preview_canvas_ratio()
+        self._caption_custom_pos = pos
+        self._caption_custom_ref_ratio = ref_ratio
+        stage = self.subtitle_overlay.parentWidget()
+        stage.caption_custom_pos = pos
+        stage.caption_custom_ref_ratio = ref_ratio
+        db.save_setting("caption_custom_x", f"{pos[0]:.4f}")
+        db.save_setting("caption_custom_y", f"{pos[1]:.4f}")
+        db.save_setting("caption_custom_ref_ratio", f"{ref_ratio:.6f}" if ref_ratio else "")
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        self._update_caption_position_label()
+        stage.update_captions()
+        self.log(f"Subtitle position updated: X {round(pos[0] * 100)}%, Y {round(pos[1] * 100)}%.")
+
+    def _reset_caption_position(self):
+        self._caption_custom_pos = None
+        self._caption_custom_ref_ratio = None
+        stage = self.subtitle_overlay.parentWidget()
+        stage.caption_custom_pos = None
+        stage.caption_custom_ref_ratio = None
+        db.save_setting("caption_custom_x", "")
+        db.save_setting("caption_custom_y", "")
+        db.save_setting("caption_custom_ref_ratio", "")
+        self._ready_preview_signature = None
+        self._preview_video_path = None
+        self._exported_video_path = None
+        self._update_caption_position_label()
+        stage.update_captions()
+        self.log("Subtitle position reset to Auto.")
 
     def _caption_text_for_line(self, line) -> str:
         if getattr(line, "keep_original_audio", False):

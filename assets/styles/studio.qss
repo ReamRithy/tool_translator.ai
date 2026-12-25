@@ -244,3 +244,55 @@ QWidget#subtitleStudio QFrame#bannerStudioPanel QPushButton#replaceBannerImageBu
     color: #9aa5b6;
     font-size: 11px;
 }
+
+/* ── Voice Tab Embedded Console Log ────────────────────────────────── */
+#voiceConsoleBox {
+    border-top: 1px solid #2b3340;
+    background: transparent;
+}
+
+#voiceConsoleTitle {
+    color: #e6ebf4;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#voiceLogErrorBadge {
+    background-color: #1f2530;
+    color: #9aa5b6;
+    border: 1px solid #2f3847;
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+#voiceLogErrorBadge[logState="error"] {
+    background-color: rgba(255, 91, 119, 0.18);
+    color: #ff6f86;
+    border: 1px solid rgba(255, 91, 119, 0.48);
+}
+
+#voiceLogFilterBtn {
+    background-color: #1f2530;
+    color: #c8d0dc;
+    border: 1px solid #303a4b;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+}
+
+#voiceLogFilterBtn:checked {
+    background-color: rgba(255, 91, 119, 0.22);
+    color: #ff8fa2;
+    border: 1px solid #ff5b77;
+}
+
+QTextEdit#voiceLogConsole {
+    background-color: #090c12;
+    color: #d8e0ec;
+    border: 1px solid #263041;
+    border-radius: 8px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 11px;
+}

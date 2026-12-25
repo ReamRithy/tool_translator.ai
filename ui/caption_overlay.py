@@ -1,7 +1,7 @@
 """Rounded translucent pill captions with live animation styles, anchored to the displayed video."""
 
 import math
-from PyQt6.QtCore import Qt, QRect, QRectF
+from PyQt6.QtCore import Qt, QPointF, QRect, QRectF, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QFont, QPainter, QPen, QTextDocument, QTextOption, QTextCursor,
     QTextCharFormat,
@@ -12,11 +12,15 @@ from modules.caption_layout import (
     CAPTION_FONT,
     DEFAULT_CAPTION_STYLE,
     caption_font_size,
+    normalize_caption_position,
     normalize_caption_style,
 )
 
 
 class CaptionOverlay(QLabel):
+    positionDragged = pyqtSignal(float, float)
+    positionCommitted = pyqtSignal(float, float)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._document = None
@@ -30,7 +34,74 @@ class CaptionOverlay(QLabel):
         self._pill_rect = QRectF()
         self._base_frame = QRectF()
         self._base_anchor = None
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._dragging = False
+        self._hovered = False
+        self._drag_origin_global = QPointF()
+        self._drag_origin_center = QPointF()
+        self._last_drag_pos = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("Drag subtitle to place it anywhere on the video")
+
+    def _canvas_rect(self) -> QRectF:
+        parent = self.parentWidget()
+        if parent is not None and hasattr(parent, "video"):
+            return QRectF(parent.video.geometry())
+        return self._base_frame
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        if not self._dragging:
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.text():
+            canvas = self._canvas_rect()
+            if not canvas.isEmpty():
+                self._dragging = True
+                self._drag_origin_global = event.globalPosition()
+                pill_center_in_parent = QPointF(self.geometry().topLeft()) + self._pill_rect.center()
+                self._drag_origin_center = pill_center_in_parent
+                self._last_drag_pos = None
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            canvas = self._canvas_rect()
+            if not canvas.isEmpty():
+                delta = event.globalPosition() - self._drag_origin_global
+                center = self._drag_origin_center + delta
+                nx = (center.x() - canvas.left()) / canvas.width()
+                ny = (center.y() - canvas.top()) / canvas.height()
+                pos = normalize_caption_position((nx, ny))
+                if pos is not None:
+                    self._last_drag_pos = pos
+                    self.positionDragged.emit(pos[0], pos[1])
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            pos = self._last_drag_pos
+            self._last_drag_pos = None
+            self.update()
+            if pos is not None:
+                self.positionCommitted.emit(pos[0], pos[1])
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def setText(self, text):
         super().setText(text)
@@ -222,7 +293,11 @@ class CaptionOverlay(QLabel):
         border_color = QColor(181, 92, 255, 150) if self._style_id == "neon_glow" else QColor(255, 255, 255, 26)
         radius = max(6.0, self._font_pixels * 0.36)
         painter.setBrush(bg_color)
-        painter.setPen(QPen(border_color, 1.0))
+        if self._dragging or self._hovered:
+            border_pen = QPen(QColor("#a875ff"), 1.6, Qt.PenStyle.DashLine)
+        else:
+            border_pen = QPen(border_color, 1.0)
+        painter.setPen(border_pen)
         painter.drawRoundedRect(self._pill_rect, radius, radius)
 
         painter.translate(self._pill_rect.left() + self._text_offset_x, self._pill_rect.top() + self._text_offset_y)

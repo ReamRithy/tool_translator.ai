@@ -191,6 +191,66 @@ def active_caption_chunk(text: str, start: float, end: float, position: float,
     return None, -1
 
 
+def normalize_caption_position(position) -> tuple[float, float] | None:
+    """Validate normalized (x, y) caption center coordinates inside the full video canvas."""
+    if not position or len(position) != 2:
+        return None
+    try:
+        x, y = float(position[0]), float(position[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return min(0.95, max(0.05, x)), min(0.96, max(0.04, y))
+
+
+def manual_caption_anchor(x: float, y: float) -> CaptionAnchor:
+    """Build a CaptionAnchor directly at user-dragged coordinates on the full video canvas."""
+    cx, cy = normalize_caption_position((x, y)) or (0.5, 0.87)
+    width = max(0.20, min(0.90, 2.0 * min(cx - 0.03, 0.97 - cx)))
+    return CaptionAnchor(cx, cy, width)
+
+
+def project_caption_position(position, source_size=None, output_size=None,
+                             video_fit: str = "fit", ref_ratio: float | None = None) -> tuple[float, float] | None:
+    """Map a dragged (x, y) position accurately when preview and export aspect ratios differ.
+
+    - Same aspect ratio (e.g., dragged in 9:16 preview, exported as 9:16): returns (x, y) unchanged
+      so placements inside black letterbox bars stay pixel-exact.
+    - Different aspect ratio (e.g., dragged to bottom of 16:9 picture inside 9:16 preview, then
+      exported as Original 16:9): remaps through the actual video picture rectangle so the subtitle
+      stays glued to the exact same part of the video frame instead of drifting toward the center.
+    """
+    pos = normalize_caption_position(position)
+    if pos is None:
+        return None
+    if not source_size or not output_size or not ref_ratio:
+        return pos
+    try:
+        ref = float(ref_ratio)
+        sw, sh = float(source_size[0]), float(source_size[1])
+        ow, oh = float(output_size[0]), float(output_size[1])
+    except (TypeError, ValueError, IndexError):
+        return pos
+    if not (math.isfinite(ref) and ref > 0 and sw > 0 and sh > 0 and ow > 0 and oh > 0):
+        return pos
+    out_ratio = ow / oh
+    if abs(ref - out_ratio) <= 0.03:
+        return pos
+    from modules.video_formats import video_content_rect
+    ref_w, ref_h = max(16, round(ref * 1000)), 1000
+    rx, ry, rw, rh = video_content_rect((round(sw), round(sh)), (ref_w, ref_h), "fit")
+    ox, oy, o_cw, o_ch = video_content_rect((round(sw), round(sh)), (round(ow), round(oh)), video_fit)
+    if rw <= 0 or rh <= 0 or o_cw <= 0 or o_ch <= 0:
+        return pos
+    # Convert from reference preview canvas -> normalized picture coords -> export canvas.
+    u = (pos[0] * ref_w - rx) / rw
+    v = (pos[1] * ref_h - ry) / rh
+    mapped_x = (ox + u * o_cw) / ow
+    mapped_y = (oy + v * o_ch) / oh
+    return normalize_caption_position((mapped_x, mapped_y)) or pos
+
+
 def caption_anchor(masks=(), source_size=None, output_size=None, fit="fit"):
     """Place captions over a lower subtitle cover, ignoring small corner logos."""
     masks = validated_masks(masks)

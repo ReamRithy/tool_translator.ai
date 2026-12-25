@@ -222,10 +222,16 @@ class VoiceCloneEngine:
                         trimmed = Path(temporary) / "trimmed.wav"
                         trim_outer_silence(pcm, trimmed)
                         append_pcm(joined, trimmed)
+                from modules.voxpocket import apply_clarity_mastering, reference_needs_clarity_boost
                 with wave.open(str(combined), "rb") as audio:
                     duration = audio.getnframes() / audio.getframerate()
+                clarified = Path(temporary) / "clarified.wav"
+                apply_clarity_mastering(
+                    combined, clarified,
+                    boost_clarity=reference_needs_clarity_boost(sample),
+                )
                 completed = Path(temporary) / ("complete" + destination.suffix.lower())
-                export_clone(combined, completed)
+                export_clone(clarified, completed)
                 os.replace(completed, destination)
             return TTSResult(str(destination), profile["name"], speed, pitch_semitones,
                              duration_sec=duration, engine_used="voxpocket-clone")

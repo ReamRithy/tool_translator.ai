@@ -62,6 +62,7 @@ _PATHS = {
     "video": '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/>',
     "wave": '<path d="M3 9v6M6 5v14M9 8v8M12 3v18M15 6v12M18 8v8M21 4v16"/>',
     "speaker": '<path d="M3 9h4l6-5v16l-6-5H3zM17 8a6 6 0 0 1 0 8M20 5a10 10 0 0 1 0 14"/>',
+    "speaker_muted": '<path d="M3 9h4l6-5v16l-6-5H3zM16 9l5 6M21 9l-5 6"/>',
     "image": '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m3 17 6-6 4 4 4-3 5 5"/><circle cx="16" cy="9" r="2"/>',
     "minus": '<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 10h8"/>',
     "plus": '<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 10h8M10 6v8"/>',
@@ -74,6 +75,7 @@ _PATHS = {
     "play": '<path d="m6 3 15 9-15 9z"/>',
     "tag": '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/>',
     "motion": '<path d="M3 7h10M8 7v11M14 13h7m-3-3 3 3-3 3"/>',
+    "copy": '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
 }
 
 

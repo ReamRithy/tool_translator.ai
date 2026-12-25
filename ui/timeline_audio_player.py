@@ -3,7 +3,7 @@
 import os
 
 from PyQt6.QtCore import QObject, QTimer, QUrl
-from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PyQt6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
 
 class TimelineAudioPlayer(QObject):
@@ -19,6 +19,14 @@ class TimelineAudioPlayer(QObject):
         timeline.player.playbackStateChanged.connect(self.sync)
         timeline.player.sourceChanged.connect(self.sync)
         timeline.page.audio_output.mutedChanged.connect(self.sync)
+
+    def sync_device(self):
+        default_device = QMediaDevices.defaultAudioOutput()
+        if default_device.isNull():
+            return
+        for _, output, _ in self.voices.values():
+            if output.device() != default_device:
+                output.setDevice(default_device)
 
     def rebuild(self):
         active = {clip.id for clip in self.timeline.sound_clips}
@@ -51,7 +59,8 @@ class TimelineAudioPlayer(QObject):
             if clip.id not in self.voices:
                 if not inside or not playing or clip.muted:
                     continue
-                output = QAudioOutput(self)
+                default_device = QMediaDevices.defaultAudioOutput()
+                output = QAudioOutput(default_device, self) if not default_device.isNull() else QAudioOutput(self)
                 player = QMediaPlayer(self)
                 player.setAudioOutput(output)
                 if hasattr(player, "setPitchCompensation"):

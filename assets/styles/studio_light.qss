@@ -99,3 +99,42 @@ QMessageBox#voiceBatchDialog QPushButton { background: #e3eef8; color: #203b5b; 
 #taskProgressStatus {
     color: #5b677a;
 }
+
+/* ── Voice Tab Embedded Console Log ────────────────────────────────── */
+#voiceConsoleBox {
+    border-top: 1px solid #d1d9e6;
+}
+
+#voiceConsoleTitle {
+    color: #1f2937;
+}
+
+#voiceLogErrorBadge {
+    background-color: #eef2f7;
+    color: #4b5563;
+    border: 1px solid #cbd5e1;
+}
+
+#voiceLogErrorBadge[logState="error"] {
+    background-color: #fde8ec;
+    color: #be123c;
+    border: 1px solid #f4a4b5;
+}
+
+#voiceLogFilterBtn {
+    background-color: #f3f6fb;
+    color: #374151;
+    border: 1px solid #cbd5e1;
+}
+
+#voiceLogFilterBtn:checked {
+    background-color: #fde8ec;
+    color: #be123c;
+    border: 1px solid #e11d48;
+}
+
+QTextEdit#voiceLogConsole {
+    background-color: #f8fafc;
+    color: #1e293b;
+    border: 1px solid #cbd5e1;
+}

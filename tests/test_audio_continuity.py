@@ -132,6 +132,27 @@ class AudioContinuityTests(unittest.TestCase):
         self.processor.merge_audio_into_video(video, audio, str(output), burn_subtitles=False)
         self.assertGreaterEqual(self.processor.get_duration(str(output)), 1.95)
 
+    def test_compact_dead_silence_removes_long_split_holes_and_keeps_speech(self):
+        from modules.audio_continuity import compact_dead_silence
+        signal = np.concatenate([
+            np.zeros(round(0.4 * RATE)),
+            tone(0.4, 220),
+            np.zeros(round(0.9 * RATE)),
+            tone(0.4, 440),
+            np.zeros(round(0.8 * RATE)),
+            tone(0.3, 880),
+            np.zeros(round(0.5 * RATE)),
+        ])
+        source = self.clip("choppy", signal)
+        compacted = self.root / "smooth.wav"
+        dur = compact_dead_silence(source, compacted)
+        # 1.10s of speech + ~0.05s outer pads + 2 * 0.065s interior breaths ~= 1.28s (down from 3.70s!)
+        self.assertLess(dur, 1.45)
+        self.assertGreater(dur, 1.15)
+        samples = read_audio(compacted)
+        self.assertAlmostEqual(peak_frequency(samples[round(0.1 * RATE):round(0.35 * RATE)]), 220, delta=12)
+        self.assertAlmostEqual(peak_frequency(samples[-round(0.25 * RATE):-round(0.05 * RATE)]), 880, delta=12)
+
 
 if __name__ == "__main__":
     unittest.main()

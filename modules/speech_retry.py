@@ -12,6 +12,7 @@ import math
 class SpeechRequestBudget:
     max_attempts: int
     max_concurrency: int
+    split_on_interrupted: bool = False
 
 
 _request_budget = ContextVar("speech_request_budget", default=None)
@@ -22,9 +23,9 @@ def current_speech_budget():
 
 
 @contextmanager
-def speech_request_budget(*, max_attempts=1, max_concurrency=1):
+def speech_request_budget(*, max_attempts=1, max_concurrency=1, split_on_interrupted=False):
     """Let the batch own retries and divide its request limit between workers."""
-    budget = SpeechRequestBudget(max(1, max_attempts), max(1, max_concurrency))
+    budget = SpeechRequestBudget(max(1, max_attempts), max(1, max_concurrency), bool(split_on_interrupted))
     token = _request_budget.set(budget)
     try:
         yield

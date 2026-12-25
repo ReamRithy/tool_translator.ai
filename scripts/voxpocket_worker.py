@@ -42,6 +42,10 @@ def load_model(lora_dict=None, lora_weights_path=None):
     )
 
 
+DEFAULT_CFG_VALUE = 2.0
+DEFAULT_INFERENCE_TIMESTEPS = 20
+
+
 def _is_valid_audio(audio, np_mod) -> bool:
     return bool(audio.size and np_mod.isfinite(audio).all() and np_mod.max(np_mod.abs(audio)) >= 1e-6)
 
@@ -51,6 +55,10 @@ def synthesize(model, job):
     import soundfile as sf
     sample_rate = int(model.tts_model.sample_rate)
     text = job["text"]
+    cfg_value = float(job.get("cfg_value", DEFAULT_CFG_VALUE))
+    cfg_value = max(1.0, min(4.0, cfg_value))
+    steps = int(job.get("inference_timesteps", DEFAULT_INFERENCE_TIMESTEPS))
+    steps = max(4, min(40, steps))
     nonspace_len = len("".join(text.split()))
     max_expected_samples = round(max(2.6, nonspace_len / 11.0) * sample_rate) if nonspace_len >= 12 else 0
 
@@ -59,14 +67,15 @@ def synthesize(model, job):
     for _ in range(attempts):
         candidate = np.asarray(model.generate(
             text=text, prompt_wav_path=job["reference"], prompt_text=job["transcript"],
-            cfg_value=2.0, inference_timesteps=10, normalize=False, denoise=False,
+            cfg_value=cfg_value, inference_timesteps=steps, normalize=False, denoise=False,
             retry_badcase=True, retry_badcase_max_times=2,
         ), dtype=np.float32).reshape(-1)
         if _is_valid_audio(candidate, np):
+            if not max_expected_samples or candidate.size <= max_expected_samples:
+                best = candidate
+                break
             if best is None or candidate.size < best.size:
                 best = candidate
-            if not max_expected_samples or candidate.size <= max_expected_samples:
-                break
     if best is None:
         raise ValueError("The model returned empty, silent or invalid audio. Try a clearer reference.")
     sf.write(job["output"], best, sample_rate, subtype="PCM_16")

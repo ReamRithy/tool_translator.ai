@@ -257,13 +257,14 @@ class PreviewStage(QWidget):
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.time_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.caption_anchor = CaptionAnchor()
+        self.caption_custom_pos = None
+        self.caption_custom_ref_ratio = None
         self.preview_aspect = 0
         for child in (video, self.motion_overlay, self.promo_overlay, captions, badge):
             child.setParent(self)
         self.motion_overlay.hide()
         self.promo_overlay.hide()
         self.setMinimumHeight(180)
-        self.captions.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.video.frameGeometryChanged.connect(self.update_captions)
 
     def resizeEvent(self, event):
@@ -317,20 +318,34 @@ class PreviewStage(QWidget):
         self.promo_overlay.place(frame)
         for overlay in self.banner_overlays:
             overlay.place(QRectF(self.video.geometry()) if overlay.config.position == "Custom (drag)" else frame)
+        from modules.caption_layout import manual_caption_anchor, project_caption_position
         from modules.motion_banner import banner_caption_anchor, banner_geometry
-        anchor = self.caption_anchor
-        if not frame.isEmpty():
-            for overlay in self.banner_overlays:
-                if overlay.config.position == "Custom (drag)" and overlay.config.enabled and overlay.config.avoid_subtitles:
-                    canvas = QRectF(self.video.geometry())
-                    box = banner_geometry(overlay.config, canvas.width(), canvas.height()).translated(canvas.topLeft())
-                    caption_y = frame.top() + anchor.y * frame.height()
-                    if box.top() < caption_y + frame.height() * .05 and box.bottom() > caption_y - frame.height() * .05:
-                        from dataclasses import replace
-                        anchor = replace(anchor, y=max(.1, (box.top() - frame.top()) / frame.height() - .06))
-                else:
-                    anchor = banner_caption_anchor(anchor, overlay.config, frame.width(), frame.height())
-        self.captions.place(frame, anchor)
+        canvas = QRectF(self.video.geometry())
+        if self.caption_custom_pos is not None and not canvas.isEmpty():
+            # Respect the user's dragged position, projecting across aspect ratios if preview changed.
+            src_size = self.video.display_frame_size()
+            source_pair = (src_size.width(), src_size.height()) if not src_size.isEmpty() else None
+            projected = project_caption_position(
+                self.caption_custom_pos,
+                source_size=source_pair,
+                output_size=(canvas.width(), canvas.height()),
+                video_fit="fill" if self.preview_aspect == 2 else "fit",
+                ref_ratio=self.caption_custom_ref_ratio,
+            ) or self.caption_custom_pos
+            self.captions.place(canvas, manual_caption_anchor(*projected))
+        else:
+            anchor = self.caption_anchor
+            if not frame.isEmpty():
+                for overlay in self.banner_overlays:
+                    if overlay.config.position == "Custom (drag)" and overlay.config.enabled and overlay.config.avoid_subtitles:
+                        box = banner_geometry(overlay.config, canvas.width(), canvas.height()).translated(canvas.topLeft())
+                        caption_y = frame.top() + anchor.y * frame.height()
+                        if box.top() < caption_y + frame.height() * .05 and box.bottom() > caption_y - frame.height() * .05:
+                            from dataclasses import replace
+                            anchor = replace(anchor, y=max(.1, (box.top() - frame.top()) / frame.height() - .06))
+                    else:
+                        anchor = banner_caption_anchor(anchor, overlay.config, frame.width(), frame.height())
+            self.captions.place(frame, anchor)
         self.motion_overlay.raise_()
         self.promo_overlay.raise_()
         for overlay in self.banner_overlays:
